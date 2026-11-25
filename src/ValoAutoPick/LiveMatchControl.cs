@@ -34,11 +34,6 @@ internal sealed class LiveMatchControl : UserControl
     private bool resolvingRanks;
     private DateTimeOffset nextNameRetry;
     private DateTimeOffset nextRankRetry;
-    private OverwolfEventBridge? eventBridge;
-    private readonly Dictionary<string, LiveScore> liveScores = new(StringComparer.OrdinalIgnoreCase);
-    private DateTimeOffset? lastScoreUpdate;
-    // When the Overwolf companion last delivered anything, matched or not; separates "not running" from "not matched".
-    private DateTimeOffset? lastBridgeMessage;
     // Party ID per player (only groups of two or more in this match) and a stable letter index per party.
     private readonly Dictionary<string, string> playerParties = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, int> partyIndexes = new(StringComparer.OrdinalIgnoreCase);
@@ -49,7 +44,7 @@ internal sealed class LiveMatchControl : UserControl
     private DateTimeOffset endedAt;
     private DateTimeOffset nextFinalAttempt;
     private bool resolvingFinal, finalApplied, finalGaveUp;
-    private MatchAnalytics? finalResults;
+
     private static readonly TimeSpan FinalRetryInterval = TimeSpan.FromSeconds(10);
     // Riot usually publishes match details within a minute; stop asking after this long.
     private static readonly TimeSpan FinalGiveUpAfter = TimeSpan.FromMinutes(5);
@@ -91,7 +86,7 @@ internal sealed class LiveMatchControl : UserControl
         detailCard.Controls.Add(details); detailCard.Controls.Add(detailTitle);
         content.Controls.Add(listCard, 0, 0); content.Controls.Add(detailCard, 1, 0);
         root.Controls.Add(header, 0, 0); root.Controls.Add(summaryCard, 0, 1); root.Controls.Add(content, 0, 2); Controls.Add(root);
-        renderTimer.Tick += (_, _) => { if (ExpireStaleSnapshot() || ExpireScores()) dirty = true; if (dirty) { dirty = false; RenderState(); } };
+        renderTimer.Tick += (_, _) => { if (ExpireStaleSnapshot()) dirty = true; if (dirty) { dirty = false; RenderState(); } };
         renderTimer.Start();
         pollTimer.Tick += async (_, _) => await RefreshLiveAsync();
         // A roster that aged out while the tab was hidden must be gone before the tab is painted, not after the request returns.
@@ -146,11 +141,6 @@ internal sealed class LiveMatchControl : UserControl
         {
             ResetSession();
             return Task.CompletedTask;
-        }
-        if (eventBridge is null)
-        {
-            try { eventBridge = new OverwolfEventBridge(Storage.Folder, ReceiveGameEvents); }
-            catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Net.Sockets.SocketException) { }
         }
         if ((requireVisible && !Visible) || polling || DateTimeOffset.UtcNow < nextRetry) return Task.CompletedTask;
         return RefreshLiveCoreAsync();
@@ -216,7 +206,6 @@ internal sealed class LiveMatchControl : UserControl
                 state.ApplyNames(playerNames);
                 state.ApplyRanks(playerRanks);
                 state.ApplyParties(playerParties);
-                if (match is not null) state.ApplyScores(liveScores);
                 if (!string.Equals(previousMatchId, currentMatchId, StringComparison.OrdinalIgnoreCase))
                 {
                     selectedSlot = null;
@@ -257,9 +246,6 @@ internal sealed class LiveMatchControl : UserControl
         playerNames.Clear();
         playerRanks.Clear();
         rankRetries.Clear();
-        liveScores.Clear();
-        lastScoreUpdate = null;
-        lastBridgeMessage = null;
         playerParties.Clear();
         partyIndexes.Clear();
         nextPartyLookup = DateTimeOffset.MinValue;
@@ -267,48 +253,6 @@ internal sealed class LiveMatchControl : UserControl
         nextRankRetry = DateTimeOffset.MinValue;
     }
 
-    private void ReceiveGameEvents(string message)
-    {
-        if (IsDisposed || Disposing || !IsHandleCreated) return;
-        try
-        {
-            BeginInvoke(() =>
-            {
-                if (IsDisposed || Disposing || !state.Values.TryGetValue("stage", out var stage) || stage != "game" ||
-                    !state.Values.TryGetValue("match_id", out var matchId)) return;
-                lastBridgeMessage = DateTimeOffset.UtcNow;
-                var self = api?.Subject ?? "";
-                var targets = state.Players.Values.Select(player => LiveMatchState.Text(player, "player_id")).Select(id =>
-                    new LiveScoreTarget(id, id.Equals(self, StringComparison.OrdinalIgnoreCase) ? api?.AccountName ?? "" :
-                        playerNames.TryGetValue(id, out var name) && !string.IsNullOrWhiteSpace(name.GameName) && !string.IsNullOrWhiteSpace(name.TagLine)
-                            ? $"{name.GameName}#{name.TagLine}" : ""));
-                var scores = LiveScoreboard.Parse(message, matchId, targets, self);
-                if (scores.Count == 0) { dirty = true; return; }
-                foreach (var pair in scores) liveScores[pair.Key] = pair.Value;
-                lastScoreUpdate = DateTimeOffset.UtcNow;
-                state.ApplyScores(liveScores);
-                dirty = true;
-            });
-        }
-        catch (InvalidOperationException) { }
-    }
-
-    private bool ExpireScores()
-    {
-        if (lastScoreUpdate is not { } updated || DateTimeOffset.UtcNow - updated < TimeSpan.FromSeconds(15)) return false;
-        liveScores.Clear(); lastScoreUpdate = null; state.ClearScores();
-        // Final results replace live values; expiring the live ones must not remove them.
-        if (finalApplied && finalResults is not null && api is not null) state.ApplyFinalStats(finalResults, api.Subject);
-        return true;
-    }
-
-    // Overwolf status for the summary line while a match is running.
-    private string LiveDataStatus()
-    {
-        if (lastScoreUpdate is not null) return "K/D/A LIVE";
-        if (lastBridgeMessage is { } at && DateTimeOffset.UtcNow - at < TimeSpan.FromSeconds(15)) return "K/D/A 照合中";
-        return "K/D/A: Overwolf 未接続";
-    }
 
     private void StartNameLookup(string subject)
     {
@@ -353,7 +297,7 @@ internal sealed class LiveMatchControl : UserControl
         if (stage == "game" && endedMatchId.Length == 0)
         {
             endedMatchId = matchId; endedAt = DateTimeOffset.UtcNow; nextFinalAttempt = DateTimeOffset.UtcNow.AddSeconds(3);
-            finalApplied = false; finalGaveUp = false; finalResults = null;
+            finalApplied = false; finalGaveUp = false;
             state.MarkEnded();
             dirty = true;
         }
@@ -364,7 +308,7 @@ internal sealed class LiveMatchControl : UserControl
 
     private void ClearEndedMatch()
     {
-        endedMatchId = ""; finalApplied = false; finalGaveUp = false; finalResults = null;
+        endedMatchId = ""; finalApplied = false; finalGaveUp = false;
     }
 
     private void StartFinalLookup(string subject)
@@ -390,7 +334,7 @@ internal sealed class LiveMatchControl : UserControl
             if (parsed.Match is not { } details || !details.Info.MatchId.Equals(matchId, StringComparison.OrdinalIgnoreCase)) return;
             var analytics = MatchAnalyticsEngine.Analyze(details);
             if (!state.ApplyFinalStats(analytics, subject)) return;
-            finalResults = analytics; finalApplied = true;
+            finalApplied = true;
             connection.Text = "試合終了 · 最終結果を表示中";
             dirty = true;
         }
@@ -521,20 +465,17 @@ internal sealed class LiveMatchControl : UserControl
         // While a failed refresh is holding the last roster, say so and hide the score: the score is the value that goes stale fastest.
         var holding = !connected && state.Players.Count > 0;
         var stateLabel = state.MatchEnded ? "試合終了" : holding ? "再接続待ち" : !connected ? "未接続" : state.Players.Count == 0 && map == "—" ? "試合待機中" : Field("stage") == "pregame" ? "ピック中" : "LIVE";
-        var phase = Field("round_phase") switch { "shopping" => "購入フェーズ", "combat" => "戦闘中", "end" => "ラウンド終了", "game_end" => "試合終了", "—" => "", var other => other };
         var mode = ModeName(Field("game_mode"));
         var parts = new List<string> { stateLabel };
         if (map != "—") parts.Add(MapCatalog.Name(map));
         if (!string.IsNullOrEmpty(mode) && !Guid.TryParse(mode, out _)) parts.Add(mode);
         if (score != "—" && !holding) parts.Add(score);
-        if (Field("round_number") is { } round && round != "—") parts.Add("ラウンド " + round);
-        if (phase.Length > 0) parts.Add(phase);
         if (Field("stage") == "final")
         {
             var outcome = Field("match_outcome") switch { "victory" => "勝利", "defeat" => "敗北", "draw" => "引き分け", _ => "" };
             parts.Insert(1, outcome.Length > 0 ? $"最終結果 · {outcome}" : "最終結果");
         }
-        else if (Field("stage") == "game") parts.Add(state.MatchEnded ? "結果を取得中" : LiveDataStatus());
+        else if (Field("stage") == "game") parts.Add(state.MatchEnded ? "結果を取得中" : "成績は試合終了後に表示");
         summary.Text = string.Join("    ", parts);
         emptyRoster.Text = !connected && state.Players.Count == 0
             ? "接続を確認中\n\nRiot に接続すると、試合情報を表示します。"
@@ -564,7 +505,7 @@ internal sealed class LiveMatchControl : UserControl
             var agentName = AgentDisplayName(p);
             var kda = V("kills") == "—" || V("deaths") == "—" || V("assists") == "—" ? "—" : $"{V("kills")} / {V("deaths")} / {V("assists")}";
             int? tier = int.TryParse(LiveMatchState.Text(p, "rank_tier"), out var t) ? t : null;
-            var status = isPregame ? V("selection") : LiveStatus(p) ?? side switch { LiveRosterSide.Ally => "味方", LiveRosterSide.Enemy => "相手", _ => "不明" };
+            var status = isPregame ? V("selection") : FinalStatus(p) ?? side switch { LiveRosterSide.Ally => "味方", LiveRosterSide.Enemy => "相手", _ => "不明" };
             rows.Add(new LiveRosterRow(pair.Key, side, V("name"), agentName, AgentId(p, agentName), tier, V("rank"), kda, status,
                 LiveMatchState.Text(p, "is_local") == "true", isPregame && V("selection") != "確定", PartyIndex(p)));
         }
@@ -582,14 +523,14 @@ internal sealed class LiveMatchControl : UserControl
         var id = LiveMatchState.Text(player, "agent_id");
         if (Guid.TryParse(id, out _) && agents.FirstOrDefault(a => a.Id.Equals(id, StringComparison.OrdinalIgnoreCase)) is { } agent) return agent.Name;
         var character = LiveMatchState.Text(player, "character");
-        return character.Length == 0 ? "—" : AgentName(character);
+        return character.Length == 0 ? "—" : character;
     }
 
     private string AgentId(System.Text.Json.Nodes.JsonObject player, string agentName)
     {
         var id = LiveMatchState.Text(player, "agent_id");
         if (id.Length > 0) return id;
-        // Event-style data names the agent instead of giving its ID; map it back so the embedded icon can still be shown.
+        // Without an ID, map the agent's name back so the embedded icon can still be shown.
         return agents.FirstOrDefault(a => a.Name.Equals(agentName, StringComparison.OrdinalIgnoreCase))?.Id ?? "";
     }
 
@@ -606,20 +547,14 @@ internal sealed class LiveMatchControl : UserControl
             : "";
         details.Text = $"{V("name")}\n\nエージェント   {AgentDisplayName(p)}{party}\n\n直近コンペ後   {rank}" +
             (isPregame ? $"\n\n選択状況   {V("selection")}" : $"\n\nチーム   {team}" + (level == "—" ? "" : $"\n\nアカウントレベル   {level}")) +
-            (isPregame ? "\n\nピック中は味方を表示します。" : V("kills") == "—" ? "\n\nK/D/A: Overwolf イベントを待機中" : LiveDetails(p));
+            (isPregame ? "\n\nピック中は味方を表示します。" : V("kills") == "—" ? "\n\nK/D/A などの成績は試合終了後に表示します。" : FinalDetails(p));
     }
 
-    // Shown in the status column during a match when Overwolf sends it: a downed player first, then a ready ultimate.
-    private static string? LiveStatus(System.Text.Json.Nodes.JsonObject p)
-    {
-        if (LiveMatchState.Text(p, "acs") is { Length: > 0 } acs) return $"ACS {acs}";
-        if (LiveMatchState.Text(p, "alive") == "false") return "ダウン";
-        if (int.TryParse(LiveMatchState.Text(p, "ult_points"), out var points) && int.TryParse(LiveMatchState.Text(p, "ult_max"), out var max) && max > 0 && points >= max)
-            return "ULT 準備完了";
-        return null;
-    }
+    // After the match the status column shows each player's ACS.
+    private static string? FinalStatus(System.Text.Json.Nodes.JsonObject p) =>
+        LiveMatchState.Text(p, "acs") is { Length: > 0 } acs ? $"ACS {acs}" : null;
 
-    private static string LiveDetails(System.Text.Json.Nodes.JsonObject p)
+    private static string FinalDetails(System.Text.Json.Nodes.JsonObject p)
     {
         string T(string key) => LiveMatchState.Text(p, key);
         var lines = new List<string> { $"K / D / A   {T("kills")} / {T("deaths")} / {T("assists")}" };
@@ -631,30 +566,12 @@ internal sealed class LiveMatchControl : UserControl
         if (T("damage").Length > 0) lines.Add($"与ダメージ   {T("damage")}");
         if (T("first_kills").Length > 0 || T("first_deaths").Length > 0)
             lines.Add($"ファーストキル / デス   {(T("first_kills").Length > 0 ? T("first_kills") : "—")} / {(T("first_deaths").Length > 0 ? T("first_deaths") : "—")}");
-        if (int.TryParse(T("headshots"), out var hs)) lines.Add($"ヘッドショットキル   {hs}");
-        if (int.TryParse(T("money"), out var money)) lines.Add($"クレジット   {money:N0}");
-        if (T("ult_points").Length > 0 && T("ult_max").Length > 0) lines.Add($"アルティメット   {T("ult_points")} / {T("ult_max")}");
-        if (T("alive") is "true" or "false") lines.Add($"状態   {(T("alive") == "true" ? "生存" : "ダウン")}");
-        var shield = T("shield") switch { "1" => "ライト (25)", "2" => "ヘビー (50)", "4" => "リジェネ (25)", "0" => "なし", _ => "" };
-        if (shield.Length > 0) lines.Add($"シールド   {shield}");
-        if (T("weapon").Length > 0) lines.Add($"武器   {WeaponName(T("weapon"))}");
-        if (T("spike") == "true") lines.Add("スパイク所持");
         return "\n\n" + string.Join("\n\n", lines);
     }
 
     internal static string ModeName(string value)
     {
         if (string.IsNullOrWhiteSpace(value) || value == "—") return "";
-        try
-        {
-            if (value.TrimStart().StartsWith('{') && JsonNode.Parse(value) is JsonObject mode)
-            {
-                var id = LiveMatchState.Text(mode, "mode");
-                if (id == "bomb" && LiveMatchState.Text(mode, "ranked") == "1") return "コンペティティブ";
-                return id switch { "bomb" => "アンレート", "quickbomb" or "quick bomb" => "スパイクラッシュ", "deathmatch" => "デスマッチ", "team_deathmatch" => "チームデスマッチ", "swift" => "スイフトプレイ", "escalation" => "エスカレーション", _ => id };
-            }
-        }
-        catch (JsonException) { }
         if (value.Contains("Swiftplay", StringComparison.OrdinalIgnoreCase) || value.Equals("swiftplay", StringComparison.OrdinalIgnoreCase) || value.Equals("swift", StringComparison.OrdinalIgnoreCase)) return "スイフトプレイ";
         if (value.Contains("QuickBomb", StringComparison.OrdinalIgnoreCase) || value.Equals("spikerush", StringComparison.OrdinalIgnoreCase)) return "スパイクラッシュ";
         if (value.Contains("HURM", StringComparison.OrdinalIgnoreCase) || value.Contains("TeamDeathmatch", StringComparison.OrdinalIgnoreCase) || value.Equals("team_deathmatch", StringComparison.OrdinalIgnoreCase)) return "チームデスマッチ";
@@ -672,30 +589,19 @@ internal sealed class LiveMatchControl : UserControl
         return value;
     }
 
-    private static string WeaponName(string value) => value switch
-    {
-        "TX_Hud_Pistol_Classic" => "クラシック", "TX_Hud_Pistol_Slim" => "ショーティー", "TX_Hud_Pistol_AutoPistol" => "フレンジー",
-        "TX_Hud_Pistol_Luger" => "ゴースト", "TX_Hud_Pistol_Sheriff" => "シェリフ", "TX_Hud_SMGs_Vector" => "スティンガー",
-        "TX_Hud_SMGs_Ninja" => "スペクター", "TX_Hud_Rifles_Burst" => "ブルドッグ", "TX_Hud_Rifles_DMR" => "ガーディアン",
-        "TX_Hud_Rifles_Ghost" => "ファントム", "TX_Hud_Rifles_Volcano" => "ヴァンダル", "TX_Hud_Sniper_Bolt" => "マーシャル",
-        "TX_Hud_Sniper_Operater" => "オペレーター", "TX_Hud_Sniper_DoubleSniper" => "アウトロー", "TX_Hud_LMG" => "アレス", "TX_Hud_HMG" => "オーディン",
-        _ => value
-    };
 
-    private static string AgentName(string name) => name.Replace("_PC_C", "", StringComparison.OrdinalIgnoreCase) switch
-    {
-        "Clay" => "レイズ", "Pandemic" => "ヴァイパー", "Wraith" => "オーメン", "Hunter" => "ソーヴァ",
-        "Thorne" => "セージ", "Wushu" => "ジェット", "Gumshoe" => "サイファー", "Sarge" => "ブリムストーン",
-        "Vampire" => "レイナ", "Guide" => "スカイ", "Stealth" => "ヨル", "Rift" => "アストラ", "Grenadier" => "KAY/O",
-        "Deadeye" => "チェンバー", "Sprinter" => "ネオン", "BountyHunter" => "フェイド", "Mage" => "ハーバー",
-        "AggroBot" => "ゲッコー", "Cable" => "デッドロック", "Sequoia" => "アイソ", "Smonk" => "クローヴ",
-        "Nox" => "ヴァイス", "Cashew" => "テホ", "Terra" => "ウェイレイ", _ => name
-    };
-
+    // A small two-player match built the same way as a real one: roster from the Riot client, names, round score.
     internal void ShowPreview()
     {
-        state.Apply("""{"info":{"match_info":{"map":"Ascent","round_number":"8","score":"{\"won\":4,\"lost\":3}","scoreboard_0":"{\"name\":\"Player One\",\"character\":\"Jett\",\"player_id\":\"one\",\"teammate\":true,\"kills\":12,\"deaths\":5,\"assists\":3,\"money\":2400,\"ult_points\":5,\"ult_max\":7}","scoreboard_1":"{\"name\":\"Player Two\",\"character\":\"Sage\",\"player_id\":\"two\",\"teammate\":false,\"kills\":8,\"deaths\":7,\"assists\":4}"}}}""");
-        connected = true; connection.Text = "プレビュー"; selectedSlot = "0"; RenderState();
+        Agent[] sample = [new("preview-jett", "Jett", "Duelist"), new("preview-sage", "Sage", "Sentinel")];
+        state.ReplaceRoster(new LiveRosterMatch("preview", "Ascent", "", [
+            new LiveRosterPlayer("one", "Blue", "preview-jett", false, false, null),
+            new LiveRosterPlayer("two", "Red", "preview-sage", false, false, null)]), "one", "Player One", sample);
+        state.ApplyNames(new Dictionary<string, (string GameName, string TagLine)>(StringComparer.OrdinalIgnoreCase) { ["two"] = ("Player Two", "") });
+        state.SetScore(4, 3);
+        connected = true; connection.Text = "プレビュー";
+        selectedSlot = state.Players.First(pair => LiveMatchState.Text(pair.Value, "player_id") == "one").Key;
+        RenderState();
     }
 
     internal void ShowFullPreview(bool pregame)
@@ -719,17 +625,7 @@ internal sealed class LiveMatchControl : UserControl
         state.ApplyParties(playerParties);
         state.ApplyRanks(ids.Select((id, i) => (id, rank: new LiveRecentRank(15 + i % 10, 40 + i)))
             .ToDictionary(item => item.id, item => item.rank, StringComparer.OrdinalIgnoreCase));
-        if (!pregame)
-        {
-            state.SetScore(7, 5);
-            state.ApplyScores(ids.Select((id, i) => (id, score: new LiveScore(10 + i, 5 + i, 2)
-                {
-                    Money = 800 + i * 400, UltPoints = i % 4 == 0 ? 7 : i % 7, UltMax = 7, Alive = i % 3 != 2,
-                    Shield = i < 5 ? 2 : null, Weapon = i < 5 ? "TX_Hud_Rifles_Volcano" : null, Spike = i == 0 ? true : null, Headshots = i == 0 ? 4 : null
-                }))
-                .ToDictionary(item => item.id, item => item.score, StringComparer.OrdinalIgnoreCase));
-            lastScoreUpdate = DateTimeOffset.UtcNow;
-        }
+        if (!pregame) state.SetScore(7, 5);
         connected = true; connection.Text = "プレビュー";
         selectedSlot = state.Players.First(pair => LiveMatchState.Text(pair.Value, "player_id") == ids[0]).Key;
         RenderState();
@@ -737,7 +633,7 @@ internal sealed class LiveMatchControl : UserControl
 
     protected override void Dispose(bool disposing)
     {
-        if (disposing && !lifetime.IsCancellationRequested) { lifetime.Cancel(); eventBridge?.Dispose(); pollTimer.Stop(); pollTimer.Dispose(); renderTimer.Stop(); renderTimer.Dispose(); }
+        if (disposing && !lifetime.IsCancellationRequested) { lifetime.Cancel(); pollTimer.Stop(); pollTimer.Dispose(); renderTimer.Stop(); renderTimer.Dispose(); }
         base.Dispose(disposing);
     }
 }

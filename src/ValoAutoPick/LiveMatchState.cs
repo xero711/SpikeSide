@@ -3,9 +3,8 @@ using System.Text.Json.Nodes;
 
 namespace ValoAutoPick;
 
-// Event-style updates (used by the preview and tests) arrive as independent, sometimes JSON-encoded values rather than a complete match.
-// The live roster itself is built by ReplaceRoster from the Riot client.
-// Keep the current match in memory; clear it when the account or match changes.
+// The live roster is built from the Riot client only (ReplaceRoster / ReplacePregame); per-player stats arrive after
+// the match from match-details (ApplyFinalStats). Keep the current match in memory; clear it when the account or match changes.
 internal sealed class LiveMatchState
 {
     private readonly Dictionary<string, JsonObject> players = new(StringComparer.OrdinalIgnoreCase);
@@ -40,7 +39,7 @@ internal sealed class LiveMatchState
     }
 
     // Final results from match-details for the match on screen. Only applies when the IDs match, keeps the roster,
-    // and switches the stage to "final" so live Overwolf snapshots no longer apply to it.
+    // and switches the stage to "final".
     public bool ApplyFinalStats(MatchAnalytics analytics, string self)
     {
         if (!values.TryGetValue("match_id", out var matchId) || !analytics.Info.MatchId.Equals(matchId, StringComparison.OrdinalIgnoreCase)) return false;
@@ -48,7 +47,7 @@ internal sealed class LiveMatchState
         foreach (var player in players.Values)
         {
             if (analytics.FindPlayer(Text(player, "player_id")) is not { } stats) continue;
-            foreach (var key in LiveScoreKeys) player.Remove(key);
+            foreach (var key in FinalStatKeys) player.Remove(key);
             if (stats.Kills is int k) player["kills"] = k;
             if (stats.Deaths is int d) player["deaths"] = d;
             if (stats.Assists is int a) player["assists"] = a;
@@ -88,34 +87,7 @@ internal sealed class LiveMatchState
         }
     }
 
-    public void ApplyScores(IReadOnlyDictionary<string, LiveScore> scores)
-    {
-        foreach (var player in players.Values)
-        {
-            if (!scores.TryGetValue(Text(player, "player_id"), out var score)) continue;
-            player["kills"] = score.Kills; player["deaths"] = score.Deaths; player["assists"] = score.Assists;
-            SetOrRemove(player, "money", score.Money);
-            SetOrRemove(player, "ult_points", score.UltPoints);
-            SetOrRemove(player, "ult_max", score.UltMax);
-            SetOrRemove(player, "alive", score.Alive);
-            SetOrRemove(player, "shield", score.Shield);
-            SetOrRemove(player, "weapon", score.Weapon);
-            SetOrRemove(player, "spike", score.Spike);
-            SetOrRemove(player, "headshots", score.Headshots);
-        }
-    }
-
-    private static readonly string[] LiveScoreKeys = ["kills", "deaths", "assists", "money", "ult_points", "ult_max", "alive", "shield", "weapon", "spike", "headshots",
-        "acs", "adr", "hs_percent", "first_kills", "first_deaths", "damage"];
-
-    public void ClearScores()
-    {
-        foreach (var player in players.Values) foreach (var key in LiveScoreKeys) player.Remove(key);
-    }
-
-    private static void SetOrRemove(JsonObject player, string key, int? value) { if (value is int v) player[key] = v; else player.Remove(key); }
-    private static void SetOrRemove(JsonObject player, string key, bool? value) { if (value is bool v) player[key] = v; else player.Remove(key); }
-    private static void SetOrRemove(JsonObject player, string key, string? value) { if (value is not null) player[key] = value; else player.Remove(key); }
+    private static readonly string[] FinalStatKeys = ["kills", "deaths", "assists", "acs", "adr", "hs_percent", "first_kills", "first_deaths", "damage"];
 
     // When a refresh fails, the last confirmed roster stays on screen (labelled with its time) so one dropped
     // request does not blank the list or close the player the user is reading. This decides when it must go.
@@ -163,55 +135,6 @@ internal sealed class LiveMatchState
             };
             if (!string.IsNullOrWhiteSpace(p.CharacterID)) player["agent_id"] = p.CharacterID;
             players[(slot++).ToString()] = player;
-        }
-    }
-
-    public void Apply(string message)
-    {
-        if (message.Length > 262144) throw new InvalidDataException("Live event is too large.");
-        using var doc = JsonDocument.Parse(message, new JsonDocumentOptions { MaxDepth = 32 });
-        var root = doc.RootElement;
-        if (root.ValueKind != JsonValueKind.Object) return;
-        if (root.TryGetProperty("events", out var events) && events.ValueKind == JsonValueKind.Array)
-            foreach (var item in events.EnumerateArray())
-                if (item.ValueKind == JsonValueKind.Object && item.TryGetProperty("name", out var eventName) && eventName.ValueKind == JsonValueKind.String)
-                {
-                    if (eventName.GetString() == "match_start") { if (MatchEnded) players.Clear(); MatchEnded = false; }
-                    else if (eventName.GetString() == "match_end") MatchEnded = true;
-                }
-        if (root.TryGetProperty("key", out var key) && key.ValueKind == JsonValueKind.String &&
-            (root.TryGetProperty("data", out var data) || root.TryGetProperty("value", out data)))
-            ApplyValue(key.GetString()!, data);
-        if (root.TryGetProperty("info", out var info) && info.ValueKind == JsonValueKind.Object)
-            foreach (var category in info.EnumerateObject())
-                if (category.Value.ValueKind == JsonValueKind.Object)
-                    foreach (var field in category.Value.EnumerateObject()) ApplyValue(field.Name, field.Value);
-    }
-
-    private void ApplyValue(string key, JsonElement value)
-    {
-        if (key.StartsWith("scoreboard_", StringComparison.OrdinalIgnoreCase) || key.StartsWith("roster_", StringComparison.OrdinalIgnoreCase))
-        {
-            var separator = key.IndexOf('_');
-            var slot = key[(separator + 1)..];
-            if (!int.TryParse(slot, out var n) || n < 0 || n > 99) return;
-            JsonNode? node;
-            try { node = JsonNode.Parse(value.ValueKind == JsonValueKind.String ? value.GetString() ?? "" : value.GetRawText()); }
-            catch (JsonException) { return; }
-            if (node is not JsonObject incoming) return;
-            var id = Text(incoming, "player_id");
-            if (!players.TryGetValue(slot, out var existing)) players[slot] = existing = new JsonObject();
-            else if (id.Length > 0 && Text(existing, "player_id") is { Length: > 0 } old && !id.Equals(old, StringComparison.OrdinalIgnoreCase))
-                players[slot] = existing = new JsonObject();
-            foreach (var property in incoming.ToArray()) existing[property.Key] = property.Value?.DeepClone();
-            return;
-        }
-        if (key is "map" or "game_mode" or "round_number" or "round_phase" or "score" or "match_score" or "match_id" or "match_outcome" or "team")
-        {
-            var text = value.ValueKind == JsonValueKind.String ? value.GetString() ?? "" : value.GetRawText();
-            if (key == "match_id" && text.Length > 0 && values.TryGetValue(key, out var previous) && previous.Length > 0 && previous != text)
-            { players.Clear(); values.Clear(); MatchEnded = false; }
-            values[key] = text.Length > 2048 ? text[..2048] : text;
         }
     }
 

@@ -68,19 +68,14 @@ var tests = new List<(string, Func<Task>)>();
 var now = DateTimeOffset.UtcNow;
 Settings Config() => new() { AgentId = "agent-a" };
 void Equal<T>(T expected, T actual) { if (!EqualityComparer<T>.Default.Equals(expected, actual)) throw new Exception($"Expected {expected}, got {actual}"); }
-tests.Add(("live tracker merges event updates and clears old match players", () => {
+tests.Add(("live tracker replaces the old match's players when a new match starts", () => {
     var state = new LiveMatchState();
-    state.Apply("""{"info":{"match_info":{"map":"Ascent","match_id":"one","roster_0":"{\"name\":\"Jett\",\"player_id\":\"p1\",\"teammate\":true}"}}}""");
-    state.Apply("""{"feature":"match_info","category":"match_info","key":"scoreboard_0","data":"{\"player_id\":\"p1\",\"kills\":11,\"deaths\":5}"}""");
-    state.Apply("""{"events":[{"name":"match_start","data":""}]}""");
-    Equal("Jett", LiveMatchState.Text(state.Players["0"], "name"));
-    Equal("11", LiveMatchState.Text(state.Players["0"], "kills"));
-    state.Apply("""{"events":[{"name":"match_end","data":""}]}""");
+    state.ReplaceRoster(new LiveRosterMatch("one", "Ascent", "", [new LiveRosterPlayer("p1", "Blue", "", false, false, null), new LiveRosterPlayer("p2", "Red", "", false, false, null)]), "p1", "Me#JP", []);
+    Equal(2, state.Players.Count); Equal("Me#JP", LiveMatchState.Text(state.Players["0"], "name"));
+    state.MarkEnded();
     Equal(true, state.MatchEnded);
-    state.Apply("""{"feature":"match_info","key":"match_id","value":"two"}""");
-    Equal(0, state.Players.Count); Equal(false, state.MatchEnded);
-    state.Apply("""{"key":"scoreboard_1","data":"not json"}""");
-    Equal(0, state.Players.Count);
+    state.ReplaceRoster(new LiveRosterMatch("two", "Bind", "", [new LiveRosterPlayer("p3", "Blue", "", false, false, null)]), "p3", "Me#JP", []);
+    Equal(1, state.Players.Count); Equal(false, state.MatchEnded); Equal("two", state.Values["match_id"]);
     return Task.CompletedTask;
 }));
 tests.Add(("storefront accepts absent accessories and null offer arrays", () => {
@@ -475,30 +470,6 @@ tests.Add(("live tracker parses and displays the most recent competitive rank", 
     using var missing = System.Text.Json.JsonDocument.Parse("""{"Matches":[]}"""); Equal<LiveRecentRank?>(null, LiveRecentRank.Parse(missing.RootElement));
     using var malformed = System.Text.Json.JsonDocument.Parse("""{"Matches":[{"TierAfterUpdate":"bad"}]}"""); Equal<LiveRecentRank?>(null, LiveRecentRank.Parse(malformed.RootElement));
 }));
-tests.Add(("Overwolf scoreboard only applies validated current match and participant data", () => {
-    const string match = "22222222-2222-2222-2222-222222222222", subject = "11111111-1111-1111-1111-111111111111";
-    var payload = System.Text.Json.JsonSerializer.Serialize(new { info = new { match_info = new Dictionary<string, object> {
-        ["match_id"] = match,
-        ["scoreboard_0"] = System.Text.Json.JsonSerializer.Serialize(new { player_id = subject, kills = 7, deaths = 3, assists = 2 }),
-        ["scoreboard_1"] = new { player_id = "other", kills = 5, deaths = 2, assists = 1 }
-    } } });
-    var scores = LiveScoreboard.Parse(payload, match, [subject], subject);
-    Equal(1, scores.Count); Equal(new LiveScore(7, 3, 2), scores[subject]);
-    Equal(0, LiveScoreboard.Parse(payload, "33333333-3333-3333-3333-333333333333", [subject], subject).Count);
-    Equal(0, LiveScoreboard.Parse(payload, match, ["other-player"], subject).Count);
-    Equal(0, LiveScoreboard.Parse("not-json", match, [subject], subject).Count);
-    var pseudo = System.Text.Json.JsonSerializer.Serialize(new { info = new { match_info = new Dictionary<string, object> {
-        ["pseudo_match_id"] = "session", ["scoreboard_0"] = new { player_id = subject, kills = 0, deaths = 0, assists = 0 },
-        ["scoreboard_1"] = new { player_id = "ally", kills = 1, deaths = 2, assists = 3 }
-    } } });
-    Equal(2, LiveScoreboard.Parse(pseudo, match, [subject, "ally"], subject).Count);
-    Equal(0, LiveScoreboard.Parse(pseudo, match, [subject, "different"], subject).Count);
-    var state = new LiveMatchState();
-    state.ReplaceRoster(new LiveRosterMatch(match, "Ascent", "", [new LiveRosterPlayer(subject, "Blue", "", false, false, null)]), subject, "self", []);
-    state.ApplyScores(scores); Equal("7", LiveMatchState.Text(state.Players["0"], "kills"));
-    state.ClearScores(); Equal("", LiveMatchState.Text(state.Players["0"], "kills"));
-    return Task.CompletedTask;
-}));
 tests.Add(("final match results replace the live roster values only for the same match", () => {
     const string match = "22222222-2222-2222-2222-222222222222", self = "11111111-1111-1111-1111-111111111111", enemy = "33333333-3333-3333-3333-333333333333";
     var json = $$$"""
@@ -511,7 +482,6 @@ tests.Add(("final match results replace the live roster values only for the same
     var analysis = MatchAnalyticsEngine.Analyze(MatchDetailsParser.Parse(json).Match ?? throw new Exception("Match did not parse"));
     var state = new LiveMatchState();
     state.ReplaceRoster(new LiveRosterMatch(match, "Ascent", "", [new LiveRosterPlayer(self, "Blue", "", false, false, null), new LiveRosterPlayer(enemy, "Red", "", false, false, null)]), self, "self", []);
-    state.ApplyScores(new Dictionary<string, LiveScore>(StringComparer.OrdinalIgnoreCase) { [self] = new LiveScore(3, 1, 0) { Money = 900 } });
     state.MarkEnded();
     Equal(true, state.MatchEnded); Equal("game", state.Values["stage"]);
     Equal(true, state.ApplyFinalStats(analysis, self));
@@ -555,52 +525,6 @@ tests.Add(("live party groups come from the own party and shared presences, and 
     state.ApplyParties(new Dictionary<string, string>());
     Equal(true, state.Players.Values.All(p => LiveMatchState.Text(p, "party").Length == 0));
     return Task.CompletedTask;
-}));
-tests.Add(("Overwolf scoreboard falls back to Riot ID and local flag and keeps live extras", () => {
-    const string match = "22222222-2222-2222-2222-222222222222", self = "11111111-1111-1111-1111-111111111111", ally = "44444444-4444-4444-4444-444444444444";
-    // GEP's player_id is not guaranteed to be Riot's PUUID: these entries can only be matched by name or by is_local.
-    var payload = System.Text.Json.JsonSerializer.Serialize(new { info = new { match_info = new Dictionary<string, object> {
-        ["match_id"] = match,
-        ["scoreboard_0"] = System.Text.Json.JsonSerializer.Serialize(new { player_id = "gep-1", name = "Me #JP1", is_local = true, kills = 4, deaths = 1, assists = 2,
-            money = 3900, ult_points = 7, ult_max = 7, alive = true, shield = 2, weapon = "TX_Hud_Rifles_Volcano", spike = true }),
-        ["scoreboard_1"] = new { player_id = "gep-2", name = "Friend #Tag", kills = 2, deaths = 3, assists = 0, alive = false }
-    }, kill = new { kills = "4", assists = "2", headshots = "3" } } });
-    var scores = LiveScoreboard.Parse(payload, match, [new LiveScoreTarget(self, "Me#JP1"), new LiveScoreTarget(ally, "friend#tag")], self);
-    Equal(2, scores.Count);
-    Equal(3900, scores[self].Money); Equal(7, scores[self].UltPoints); Equal(true, scores[self].Spike); Equal(3, scores[self].Headshots);
-    Equal(false, scores[ally].Alive); Equal(new LiveScore(2, 3, 0) { Alive = false }, scores[ally]);
-    // A name shared by two roster entries is ambiguous and is never used.
-    var ambiguous = LiveScoreboard.Parse(payload, match, [new LiveScoreTarget(self, ""), new LiveScoreTarget(ally, "Friend#Tag"), new LiveScoreTarget("x", "friend #tag")], self);
-    Equal(false, ambiguous.ContainsKey(ally)); Equal(true, ambiguous.ContainsKey(self));
-    // The kill/death counters alone fill in the local player only when the snapshot carries Riot's match ID.
-    var counters = System.Text.Json.JsonSerializer.Serialize(new { info = new { match_info = new { match_id = match }, kill = new { kills = 6, assists = 1 }, death = new { deaths = 2 } } });
-    Equal(new LiveScore(6, 2, 1), LiveScoreboard.Parse(counters, match, [self], self)[self]);
-    var countersNoId = System.Text.Json.JsonSerializer.Serialize(new { info = new { match_info = new { round_number = "3" }, kill = new { kills = 6 } } });
-    Equal(0, LiveScoreboard.Parse(countersNoId, match, [self], self).Count);
-    var state = new LiveMatchState();
-    state.ReplaceRoster(new LiveRosterMatch(match, "Ascent", "", [new LiveRosterPlayer(self, "Blue", "", false, false, null)]), self, "Me#JP1", []);
-    state.ApplyScores(scores);
-    Equal("3900", LiveMatchState.Text(state.Players["0"], "money")); Equal("true", LiveMatchState.Text(state.Players["0"], "alive"));
-    state.ApplyScores(new Dictionary<string, LiveScore>(StringComparer.OrdinalIgnoreCase) { [self] = new LiveScore(5, 1, 2) });
-    Equal("", LiveMatchState.Text(state.Players["0"], "money"));
-    state.ApplyScores(scores); state.ClearScores();
-    Equal("", LiveMatchState.Text(state.Players["0"], "weapon")); Equal("", LiveMatchState.Text(state.Players["0"], "kills"));
-    return Task.CompletedTask;
-}));
-tests.Add(("Overwolf local event bridge accepts authenticated loopback snapshots", async () => {
-    var folder = Path.Combine(Path.GetTempPath(), "SpikeSideBridge-" + Guid.NewGuid().ToString("N"));
-    var received = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
-    try {
-        using var bridge = new OverwolfEventBridge(folder, message => received.TrySetResult(message));
-        using var config = System.Text.Json.JsonDocument.Parse(File.ReadAllText(Path.Combine(folder, "spikeside-overwolf-bridge.json")));
-        var port = config.RootElement.GetProperty("port").GetInt32(); var token = config.RootElement.GetProperty("token").GetString();
-        using var client = new HttpClient { Timeout = TimeSpan.FromSeconds(3) };
-        using var response = await client.PostAsync($"http://127.0.0.1:{port}/events?token={token}", new StringContent("{\"info\":{}}", System.Text.Encoding.UTF8, "text/plain"));
-        Equal(System.Net.HttpStatusCode.NoContent, response.StatusCode); Equal("{\"info\":{}}", await received.Task.WaitAsync(TimeSpan.FromSeconds(3)));
-    } finally {
-        var path = Path.Combine(folder, "spikeside-overwolf-bridge.json"); if (File.Exists(path)) File.Delete(path);
-        if (Directory.Exists(folder)) Directory.Delete(folder);
-    }
 }));
 tests.Add(("live tracker rejects mismatched rosters and handles pregame ending during a poll", async () => {
     var source = new FakeLiveTrackerSource { PregameId = "match", Pregame = new MatchSnapshot("wrong", "character_select_active", [new Player("self", "", "")]) };
