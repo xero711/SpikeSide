@@ -171,16 +171,6 @@ public sealed class StorePreviewControl : UserControl
     private Action? resizeExpandedActions;
     private bool videoExpanded;
     private Control? expandedOverlayHost;
-    private readonly System.Windows.Forms.Timer videoAnimTimer = new() { Interval = 16 };
-    private const int ExpandAnimationMs = 220;
-    private const int CollapseAnimationMs = 200;
-    private bool videoAnimating;
-    private bool videoAnimCollapsing;
-    private long videoAnimStartedAt;
-    private int videoAnimDurationMs;
-    private Rectangle videoAnimStart;
-    private Rectangle videoAnimTarget;
-    private Control? videoAnimControl;
     private bool catalogLoaded;
     private bool catalogTextMetricsReady;
     private bool loadingCatalog;
@@ -248,7 +238,6 @@ public sealed class StorePreviewControl : UserControl
         expandedVideoStage.SizeChanged += (_, _) => OnExpandedStageResized();
         videoHost.DpiChangedAfterParent += (_, _) => ResizeVideoSurface();
         expandedVideoOverlay.EscapePressed += () => ExitExpandedVideo(animate: true);
-        videoAnimTimer.Tick += (_, _) => TickVideoAnimation();
         videoOpenTimer.Tick += (_, _) =>
         {
             videoOpenTimer.Stop();
@@ -326,7 +315,7 @@ public sealed class StorePreviewControl : UserControl
             videoOpenTimer.Dispose();
             videoStartTimer.Stop(); videoStartTimer.Dispose();
             videoErrorTimer.Stop(); videoErrorTimer.Dispose();
-            videoAnimTimer.Stop(); videoAnimTimer.Dispose();
+            videoTransition?.Cancel(); videoTransition = null;
             countdownTimer.Stop(); countdownTimer.Dispose();
             mediaToolTips.Dispose();
             catalog.Dispose(); loginWindow?.Dispose();
@@ -389,7 +378,9 @@ public sealed class StorePreviewControl : UserControl
 
     internal bool TryExitExpandedVideo()
     {
-        if (!videoExpanded || videoAnimCollapsing) return false;
+        // While a transition runs, Escape is consumed but does not start another one.
+        if (videoTransition is not null) return videoExpanded;
+        if (!videoExpanded) return false;
         ExitExpandedVideo(animate: true);
         return true;
     }
@@ -2223,18 +2214,11 @@ public sealed class StorePreviewControl : UserControl
             // surface: the start froze, sometimes stayed black, or stayed blurry after the host grew. The WPF
             // cover hides the surface until playback has actually started.
             videoCover.Visibility = System.Windows.Visibility.Visible;
-            var handoffBounds = videoAnimating && ReferenceEquals(videoAnimControl, videoLoadingOverlay) ? videoLoadingOverlay.Bounds : (Rectangle?)null;
             videoLoadingOverlay.Loading = false;
             videoLoadingOverlay.Visible = false;
             AttachVideoControls(ActiveVideoContainer);
-            if (handoffBounds is { } activeBounds)
-            {
-                videoAnimControl = videoHost;
-                videoHost.Dock = DockStyle.None;
-                videoHost.Bounds = activeBounds;
-                videoHost.Visible = true;
-            }
-            else RestoreVideoHost(visible: true);
+            RestoreVideoHost(visible: true);
+            if (videoExpanded) LayoutExpandedVideoControls();
             videoHost.BringToFront();
             ResizeVideoSurface();
             videoSurface.UpdateLayout();
@@ -2326,7 +2310,7 @@ public sealed class StorePreviewControl : UserControl
 
     private async Task ExpandVideoAsync()
     {
-        if (IsDisposed || Disposing) return;
+        if (IsDisposed || Disposing || videoTransition is not null) return;
         if (videoExpanded) { ExitExpandedVideo(animate: true); return; }
         if (videoHost.Visible || videoOpening || videoLoad is { IsCancellationRequested: false })
         {
@@ -2340,87 +2324,165 @@ public sealed class StorePreviewControl : UserControl
 
     private void ToggleExpandedVideo()
     {
+        if (videoTransition is not null) return;
         if (videoExpanded) ExitExpandedVideo(animate: true);
         else if (videoHost.Visible || videoOpening || videoLoad is { IsCancellationRequested: false }) EnterExpandedVideo(animate: true);
     }
 
+    // Expand and collapse run as a VideoTransition: a snapshot of the picture moves in its own windows on another thread
+    // while this thread rebuilds the layout underneath, so the motion never waits for re-parenting or layout.
+    private VideoTransition? videoTransition;
+    private const int ExpandTransitionMs = 420;
+    private const int CollapseTransitionMs = 360;
+
+    private int VideoCornerRadius => UiMetrics.Px(this, UiMetrics.CornerRadius);
+
+    private bool CanAnimateVideoTransition(Control host) =>
+        System.Windows.SystemParameters.ClientAreaAnimation && !disposingStore && !IsDisposed && !Disposing &&
+        host.IsHandleCreated && host.Visible && host is not Form { WindowState: FormWindowState.Minimized } &&
+        visualHost.IsHandleCreated && visualHost.Visible && host.ClientSize.Width >= 2 && host.ClientSize.Height >= 2;
+
     private void EnterExpandedVideo(bool animate = true)
     {
-        if (IsDisposed || Disposing || expandedVideoOverlay.IsDisposed) return;
-        if (videoExpanded)
-        {
-            if (videoAnimCollapsing && videoAnimControl is { IsDisposed: false } active)
-            {
-                var current = active.Bounds;
-                StopVideoAnimation(completePendingCollapse: false);
-                StartVideoAnimation(active, current, TargetVideoBounds(expandedVideoStage), ExpandAnimationMs, collapsing: false);
-            }
-            return;
-        }
+        if (IsDisposed || Disposing || expandedVideoOverlay.IsDisposed || videoExpanded || videoTransition is not null) return;
         var host = FindForm() ?? (Control)this;
         if (host.IsDisposed) return;
 
-        var startRectInVisual = videoHost.Visible && videoHost.Parent == visualHost && videoHost.Width >= 2 && videoHost.Height >= 2
+        // What is on screen now: the compact video, its loading cover, or the preview image.
+        var sourceInVisual = videoHost.Visible && videoHost.Parent == visualHost && videoHost.Width >= 2 && videoHost.Height >= 2
             ? videoHost.Bounds
             : TargetVideoBounds(visualHost);
-        var startScreenRect = visualHost.IsHandleCreated ? visualHost.RectangleToScreen(startRectInVisual) : Rectangle.Empty;
+        PrepareExpandedOverlay(host);
+        if (!animate || !CanAnimateVideoTransition(host))
+        {
+            ShowExpandedOverlay();
+            return;
+        }
+        var capture = VideoTransition.CaptureClient(host);
+        if (capture is null)
+        {
+            ShowExpandedOverlay();
+            return;
+        }
+        var from = host.RectangleToClient(visualHost.RectangleToScreen(sourceInVisual));
+        // The overlay is still hidden, so its handles may not be placed yet: map the stage through control locations
+        // instead of through the screen.
+        var to = TargetVideoBounds(expandedVideoStage);
+        for (Control? c = expandedVideoStage; c is not null && c != host; c = c.Parent) to.Offset(c.Location);
+        var snapshot = VideoTransition.Crop(capture, from);
+        capture.Dispose();
+        VideoTransition? transition = null;
+        transition = VideoTransition.Start(VideoTransition.Kind.Expand, host, host.RectangleToScreen(host.ClientRectangle), snapshot, null, Theme.Background,
+            from, to, VideoCornerRadius, VideoCornerRadius, ExpandTransitionMs,
+            covered: () =>
+            {
+                if (!ReferenceEquals(videoTransition, transition)) return;
+                ShowExpandedOverlay();
+                PaintNow(host);
+                transition!.Reveal();
+            },
+            finished: () => { if (ReferenceEquals(videoTransition, transition)) videoTransition = null; });
+        videoTransition = transition;
+    }
 
-        videoExpanded = true;
+    // Adds the overlay hidden and lays it out at the window's size, so the destination of the picture is known before
+    // anything on screen changes. The overlay stays in the window between uses to avoid re-creating its handles.
+    private void PrepareExpandedOverlay(Control host)
+    {
         expandedOverlayHost = host;
         ApplyExpandedOverlayTheme();
         UpdateExpandedVideoHeading();
         if (expandedVideoOverlay.Parent != host)
+        {
+            expandedVideoOverlay.Visible = false;
             host.Controls.Add(expandedVideoOverlay);
+        }
+        // Create the handles now so DPI-based sizes are right, then lay out twice: the header sets its own height
+        // (and the stage padding) from its first layout.
+        _ = expandedVideoOverlay.Handle; _ = expandedVideoHeader.Handle; _ = expandedVideoStage.Handle;
+        expandedVideoOverlay.Dock = DockStyle.None;
+        expandedVideoOverlay.Bounds = FillBounds(host, expandedVideoOverlay);
+        expandedVideoOverlay.PerformLayout();
+        resizeExpandedActions?.Invoke();
+        expandedVideoOverlay.PerformLayout();
+    }
+
+    // The area a Dock = Fill child of the host gets once in front: the display rectangle minus the docked edges
+    // (the window's own title bar is one of them).
+    private static Rectangle FillBounds(Control host, Control fill)
+    {
+        var area = host.DisplayRectangle;
+        foreach (Control child in host.Controls)
+        {
+            if (ReferenceEquals(child, fill) || !child.Visible) continue;
+            switch (child.Dock)
+            {
+                case DockStyle.Top: area = Rectangle.FromLTRB(area.Left, Math.Max(area.Top, child.Bottom), area.Right, area.Bottom); break;
+                case DockStyle.Bottom: area = Rectangle.FromLTRB(area.Left, area.Top, area.Right, Math.Min(area.Bottom, child.Top)); break;
+                case DockStyle.Left: area = Rectangle.FromLTRB(Math.Max(area.Left, child.Right), area.Top, area.Right, area.Bottom); break;
+                case DockStyle.Right: area = Rectangle.FromLTRB(area.Left, area.Top, Math.Min(area.Right, child.Left), area.Bottom); break;
+            }
+        }
+        return area.Width >= 2 && area.Height >= 2 ? area : host.ClientRectangle;
+    }
+
+    private void ShowExpandedOverlay()
+    {
+        if (videoExpanded || expandedVideoOverlay.IsDisposed) return;
+        videoExpanded = true;
         expandedVideoOverlay.Dock = DockStyle.Fill;
         expandedVideoOverlay.Visible = true;
         expandedVideoOverlay.BringToFront();
-        host.PerformLayout();
         expandedVideoOverlay.PerformLayout();
-
         AttachVideoControls(expandedVideoStage);
         UpdateVideoControls();
-
-        var targetRect = TargetVideoBounds(expandedVideoStage);
-        var animatedControl = videoHost.Visible ? (Control)videoHost : videoLoadingOverlay;
-        if (animate && !startScreenRect.IsEmpty && expandedVideoStage.IsHandleCreated)
-        {
-            var startRect = expandedVideoStage.RectangleToClient(startScreenRect);
-            StartVideoAnimation(animatedControl, startRect, targetRect, ExpandAnimationMs, collapsing: false);
-        }
-        else
-        {
-            StopVideoAnimation(completePendingCollapse: false);
-            LayoutExpandedVideoControls();
-        }
+        LayoutExpandedVideoControls();
         if (collapseVideoButton.CanFocus) collapseVideoButton.Focus();
     }
 
     private void ExitExpandedVideo(bool animate = true)
     {
+        if (videoTransition is { } running)
+        {
+            // A transition is already moving; let it finish unless the caller needs the final layout right now.
+            if (animate) return;
+            running.Cancel();
+            videoTransition = null;
+        }
         if (!videoExpanded) return;
-        if (!animate || disposingStore || IsDisposed || Disposing ||
-            !System.Windows.SystemParameters.ClientAreaAnimation ||
-            visualHost.IsDisposed || !visualHost.IsHandleCreated || !expandedVideoStage.IsHandleCreated)
+        var host = expandedOverlayHost is { IsDisposed: false } overlayHost ? overlayHost : FindForm();
+        var active = videoHost.Visible ? (Control)videoHost : videoLoadingOverlay.Visible ? videoLoadingOverlay : null;
+        if (!animate || host is null || !CanAnimateVideoTransition(host) ||
+            active is null || active.Parent != expandedVideoStage || active.Width < 2 || active.Height < 2)
         {
-            StopVideoAnimation(completePendingCollapse: false);
             FinishExitExpandedVideo();
             return;
         }
-        if (videoAnimCollapsing) return;
-
-        var activeControl = videoHost.Visible ? (Control)videoHost : videoLoadingOverlay.Visible ? videoLoadingOverlay : null;
-        if (activeControl is null || activeControl.Parent != expandedVideoStage || activeControl.Width < 2 || activeControl.Height < 2)
+        var capture = VideoTransition.CaptureClient(host);
+        if (capture is null)
         {
-            StopVideoAnimation(completePendingCollapse: false);
             FinishExitExpandedVideo();
             return;
         }
-
-        var startRect = activeControl.Bounds;
-        var destInVisual = TargetVideoBounds(visualHost);
-        var endRect = expandedVideoStage.RectangleToClient(visualHost.RectangleToScreen(destInVisual));
-        StopVideoAnimation(completePendingCollapse: false);
-        StartVideoAnimation(activeControl, startRect, endRect, CollapseAnimationMs, collapsing: true);
+        var from = host.RectangleToClient(active.RectangleToScreen(active.ClientRectangle));
+        var to = host.RectangleToClient(visualHost.RectangleToScreen(TargetVideoBounds(visualHost)));
+        var snapshot = VideoTransition.Crop(capture, from);
+        // The expanded chrome without the picture fades out while the picture returns to its place.
+        using (var g = Graphics.FromImage(capture))
+        using (var stage = new SolidBrush(expandedVideoStage.BackColor))
+            g.FillRectangle(stage, from);
+        VideoTransition? transition = null;
+        transition = VideoTransition.Start(VideoTransition.Kind.Collapse, host, host.RectangleToScreen(host.ClientRectangle), snapshot, capture, Theme.Background,
+            from, to, VideoCornerRadius, VideoCornerRadius, CollapseTransitionMs,
+            covered: () =>
+            {
+                if (!ReferenceEquals(videoTransition, transition)) return;
+                FinishExitExpandedVideo();
+                PaintNow(host);
+                transition!.Reveal();
+            },
+            finished: () => { if (ReferenceEquals(videoTransition, transition)) videoTransition = null; });
+        videoTransition = transition;
     }
 
     private void FinishExitExpandedVideo()
@@ -2429,13 +2491,7 @@ public sealed class StorePreviewControl : UserControl
         videoExpanded = false;
         if (!visualHost.IsDisposed)
             AttachVideoControls(visualHost);
-        if (!expandedVideoOverlay.IsDisposed)
-        {
-            expandedVideoOverlay.Visible = false;
-            if (expandedOverlayHost is { IsDisposed: false } host && expandedVideoOverlay.Parent == host)
-                host.Controls.Remove(expandedVideoOverlay);
-        }
-        expandedOverlayHost = null;
+        if (!expandedVideoOverlay.IsDisposed) expandedVideoOverlay.Visible = false;
         if (!videoLoadingOverlay.IsDisposed)
         {
             RoundedCorners.Release(videoLoadingOverlay);
@@ -2450,92 +2506,19 @@ public sealed class StorePreviewControl : UserControl
         }
     }
 
-    private void StartVideoAnimation(Control control, Rectangle from, Rectangle to, int durationMs, bool collapsing)
+    // Paints everything that is invalid in the window now, so the layout is complete before the transition fades out.
+    private static void PaintNow(Control host)
     {
-        if (!System.Windows.SystemParameters.ClientAreaAnimation || from == to || from.Width < 2 || from.Height < 2 || to.Width < 2 || to.Height < 2)
-        {
-            StopVideoAnimation(completePendingCollapse: false);
-            if (collapsing) FinishExitExpandedVideo();
-            else LayoutExpandedVideoControls();
-            return;
-        }
-        videoAnimControl = control;
-        videoAnimStart = from;
-        videoAnimTarget = to;
-        videoAnimDurationMs = Math.Max(1, durationMs);
-        videoAnimCollapsing = collapsing;
-        videoAnimating = true;
-        videoAnimStartedAt = Environment.TickCount64;
-        ApplyAnimatedBounds(control, from);
-        videoAnimTimer.Start();
+        if (host.IsDisposed || !host.IsHandleCreated) return;
+        RedrawWindow(host.Handle, IntPtr.Zero, IntPtr.Zero, 0x0100 /* RDW_UPDATENOW */ | 0x0080 /* RDW_ALLCHILDREN */);
     }
 
-    private void StopVideoAnimation(bool completePendingCollapse)
-    {
-        var wasCollapsing = videoAnimCollapsing;
-        videoAnimTimer.Stop();
-        videoAnimating = false;
-        videoAnimCollapsing = false;
-        videoAnimControl = null;
-        if (completePendingCollapse && wasCollapsing)
-            FinishExitExpandedVideo();
-    }
-
-    private void TickVideoAnimation()
-    {
-        if (disposingStore || IsDisposed || Disposing || !videoAnimating || videoAnimControl is null || videoAnimControl.IsDisposed)
-        {
-            StopVideoAnimation(completePendingCollapse: false);
-            return;
-        }
-        if (!videoAnimCollapsing)
-            videoAnimTarget = TargetVideoBounds(expandedVideoStage);
-        else if (!visualHost.IsDisposed && visualHost.IsHandleCreated && !expandedVideoStage.IsDisposed && expandedVideoStage.IsHandleCreated)
-            videoAnimTarget = expandedVideoStage.RectangleToClient(visualHost.RectangleToScreen(TargetVideoBounds(visualHost)));
-
-        var progress = Math.Clamp((Environment.TickCount64 - videoAnimStartedAt) / (float)videoAnimDurationMs, 0f, 1f);
-        var nextBounds = LerpRect(videoAnimStart, videoAnimTarget, EaseOutCubic(progress));
-        ApplyAnimatedBounds(videoAnimControl, nextBounds);
-
-        if (progress >= 1f)
-        {
-            var wasCollapsing = videoAnimCollapsing;
-            StopVideoAnimation(completePendingCollapse: false);
-            if (wasCollapsing) FinishExitExpandedVideo();
-            else LayoutExpandedVideoControls();
-        }
-    }
-
-    private void ApplyAnimatedBounds(Control control, Rectangle bounds)
-    {
-        if (control.Dock != DockStyle.None) control.Dock = DockStyle.None;
-        if (control.Bounds != bounds) control.Bounds = bounds;
-        if (ReferenceEquals(control, videoHost))
-            ResizeVideoSurface();
-        else if (ReferenceEquals(control, videoLoadingOverlay) && videoLoadingOverlay.Width > 1 && videoLoadingOverlay.Height > 1)
-            RoundedCorners.Apply(videoLoadingOverlay, UiMetrics.Px(videoLoadingOverlay, UiMetrics.CornerRadius));
-    }
-
-    private static float EaseOutCubic(float t)
-    {
-        t = Math.Clamp(t, 0f, 1f);
-        var inv = 1f - t;
-        return 1f - inv * inv * inv;
-    }
-
-    private static Rectangle LerpRect(Rectangle from, Rectangle to, float t)
-    {
-        static int Lerp(int a, int b, float amount) => (int)Math.Round(a + (b - a) * amount);
-        return new Rectangle(
-            Lerp(from.X, to.X, t),
-            Lerp(from.Y, to.Y, t),
-            Math.Max(2, Lerp(from.Width, to.Width, t)),
-            Math.Max(2, Lerp(from.Height, to.Height, t)));
-    }
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern bool RedrawWindow(IntPtr hwnd, IntPtr update, IntPtr region, uint flags);
 
     private void OnExpandedStageResized()
     {
-        if (!videoExpanded || videoAnimating) return;
+        if (!videoExpanded) return;
         LayoutExpandedVideoControls();
     }
 
@@ -2592,20 +2575,17 @@ public sealed class StorePreviewControl : UserControl
             target.Controls.Add(videoLoadingOverlay);
         if (videoLoadingOverlay.Visible) videoLoadingOverlay.BringToFront();
         else if (videoHost.Visible) videoHost.BringToFront();
-        if (!videoAnimating)
+        if (ReferenceEquals(target, expandedVideoStage))
+            LayoutExpandedVideoControls();
+        else
         {
-            if (ReferenceEquals(target, expandedVideoStage))
-                LayoutExpandedVideoControls();
-            else
+            RoundedCorners.Release(videoLoadingOverlay);
+            videoLoadingOverlay.Dock = DockStyle.Fill;
+            if (videoHost.Visible)
             {
-                RoundedCorners.Release(videoLoadingOverlay);
-                videoLoadingOverlay.Dock = DockStyle.Fill;
-                if (videoHost.Visible)
-                {
-                    if (videoOpening || mediaPlayer.NaturalVideoWidth <= 0 || mediaPlayer.NaturalVideoHeight <= 0)
-                        RestoreVideoHost(visible: true);
-                    ResizeVideoSurface();
-                }
+                if (videoOpening || mediaPlayer.NaturalVideoWidth <= 0 || mediaPlayer.NaturalVideoHeight <= 0)
+                    RestoreVideoHost(visible: true);
+                ResizeVideoSurface();
             }
         }
         if (videoHost.Visible)
@@ -2841,7 +2821,7 @@ public sealed class StorePreviewControl : UserControl
         resizingVideo = true;
         try
         {
-            if (!videoAnimating) FitVideoHost();
+            FitVideoHost();
             ResizeVideoContent();
         }
         finally { resizingVideo = false; }
@@ -2868,7 +2848,7 @@ public sealed class StorePreviewControl : UserControl
         var height = Math.Max(1, videoHost.ClientSize.Height / scale);
         videoSurface.Width = width;
         videoSurface.Height = height;
-        var fillFrame = videoExpanded || videoAnimating;
+        var fillFrame = videoExpanded;
         var stageColor = videoExpanded ? Theme.Background : Color.FromArgb(10, 13, 19);
         videoSurface.Background = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(stageColor.R, stageColor.G, stageColor.B));
         mediaPlayer.Stretch = fillFrame ? Stretch.UniformToFill : Stretch.Uniform;
