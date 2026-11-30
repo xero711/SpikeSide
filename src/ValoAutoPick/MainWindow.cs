@@ -182,7 +182,7 @@ public sealed class MainWindow : DarkForm
         autoQueue.Click += async (_, _) => await ToggleAutoQueue();
         region.SelectedIndexChanged += async (_, _) => { SaveSettings(); if (api.HasAccountSession) { await SignOut(clearBrowserSession: false); await RestoreAccountSession(ReadSettings()); } };
         autoStart.CheckedChanged += (_, _) => SaveSettings();
-        Resize += (_, _) => { if (WindowState != FormWindowState.Minimized) restoreState = WindowState; };
+        Resize += (_, _) => { if (WindowState != FormWindowState.Minimized) restoreState = WindowState; liveMatch?.SetWindowMinimized(WindowState == FormWindowState.Minimized); };
         Resize += (_, _) => { if (WindowState == FormWindowState.Minimized) { Hide(); tray.ShowBalloonTip(1500, Text, monitor != null ? autoQueueActive ? pickMonitoring ? "自動ピック・インキューを監視中です" : "自動インキューを監視中です" : "自動ピックを監視中です" : "監視は停止中です", ToolTipIcon.Info); } };
         VisibleChanged += (_, _) => { if (Visible && monitor != null && System.Windows.SystemParameters.ClientAreaAnimation) ledPulseTimer.Start(); };
         tray.DoubleClick += (_, _) => Restore();

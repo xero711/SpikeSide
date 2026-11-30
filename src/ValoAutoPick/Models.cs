@@ -57,6 +57,8 @@ public sealed class Settings
     public string Region { get; set; } = "auto";
     public bool SystemBrowserLogin { get; set; }
     public string Theme { get; set; } = "dark";
+    public string LiveEngineMode { get; set; } = "balanced";
+    public bool LiveEngineEnabled { get; set; } = true;
     public Settings Normalize()
     {
         if (!Guid.TryParse(AgentId, out _)) AgentId = "";
@@ -64,6 +66,12 @@ public sealed class Settings
         if (Edition.IsTrial) MapAgents.Clear();
         if (!new[] { "auto", "ap", "na", "eu", "kr", "br", "latam", "pbe" }.Contains(Region)) Region = "auto";
         Theme = string.Equals(Theme, "light", StringComparison.OrdinalIgnoreCase) ? "light" : "dark";
+        LiveEngineMode = (LiveEngineMode ?? "").Trim().ToLowerInvariant() switch
+        {
+            "ultralight" or "ultra_light" or "ultra-light" => "ultralight",
+            "precision" => "precision",
+            _ => "balanced"
+        };
         return this;
     }
 }

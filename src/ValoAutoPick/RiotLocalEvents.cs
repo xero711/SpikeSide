@@ -9,6 +9,8 @@ internal static class RiotLocalEvents
 {
     internal enum Notification { None, QueueChanged, PregameChanged, Reconnect }
 
+    internal static event Action<string, LivePresenceUpdate>? PresenceUpdated;
+
     internal static Task Listen(RiotApi api, Action changed, CancellationToken ct) =>
         ListenCore(api, () => api.Subject, _ => { }, (_, _) => changed(), _ => { }, ct);
 
@@ -136,15 +138,23 @@ internal static class RiotLocalEvents
             if (data.RootElement.ValueKind != JsonValueKind.Object) return Notification.None;
             var phase = GetText(data.RootElement, "sessionLoopState");
             var party = GetText(data.RootElement, "partyState");
-            if (phase.Length == 0 && data.RootElement.TryGetProperty("matchPresenceData", out var matchData))
+            var matchData = data.RootElement.TryGetProperty("matchPresenceData", out var md) && md.ValueKind == JsonValueKind.Object ? md : default;
+            var partyData = data.RootElement.TryGetProperty("partyPresenceData", out var pd) && pd.ValueKind == JsonValueKind.Object ? pd : default;
+            if (phase.Length == 0 && matchData.ValueKind == JsonValueKind.Object)
                 phase = GetText(matchData, "sessionLoopState");
-            if (data.RootElement.TryGetProperty("partyPresenceData", out var partyData))
+            if (partyData.ValueKind == JsonValueKind.Object)
             {
                 if (party.Length == 0) party = GetText(partyData, "partyState");
                 if (phase.Length == 0) phase = GetText(partyData, "partyOwnerSessionLoopState");
             }
+            var mapId = GetText(matchData, "matchMap");
+            if (mapId.Length == 0) mapId = GetText(data.RootElement, "matchMap");
+            int? allyScore = TryGetScore(data.RootElement, matchData, partyData, "partyOwnerMatchScoreAllyTeam");
+            int? enemyScore = TryGetScore(data.RootElement, matchData, partyData, "partyOwnerMatchScoreEnemyTeam");
+            if (phase.Length > 0 || allyScore.HasValue)
+                PresenceUpdated?.Invoke(subject, new LivePresenceUpdate(phase, party, mapId, allyScore, enemyScore));
             if (phase.Length == 0 && party.Length == 0) return Notification.None;
-            var current = phase + "|" + party;
+            var current = $"{phase}|{party}|{allyScore ?? -1}:{enemyScore ?? -1}";
             if (current == lastPresence) return Notification.None;
             lastPresence = current;
             if (phase.Equals("PREGAME", StringComparison.OrdinalIgnoreCase) ||
@@ -154,6 +164,21 @@ internal static class RiotLocalEvents
         }
         catch (FormatException) { return Notification.None; }
         catch (JsonException) { return Notification.None; }
+    }
+
+    private static int? TryGetScore(JsonElement root, JsonElement match, JsonElement party, string property)
+    {
+        foreach (var container in new[] { root, match, party })
+        {
+            if (container.ValueKind == JsonValueKind.Object &&
+                container.TryGetProperty(property, out var element) &&
+                element.ValueKind == JsonValueKind.Number &&
+                element.TryGetInt32(out var value) && value >= 0)
+            {
+                return value;
+            }
+        }
+        return null;
     }
 
     private static string GetText(JsonElement element, string name) =>

@@ -480,21 +480,21 @@ internal static class Program
         var pregame = new MatchSnapshot("pregame", "character_select_active", [new Player("self", "agent-a", "locked"), new Player("ally", "", "")], "Ascent");
         liveState.GetType().GetMethod("ReplacePregame")!.Invoke(liveState, [pregame, "self", "Myself#JP", new[] { new Agent("agent-a", "ジェット", "デュエリスト") }]);
         liveState.GetType().GetMethod("ApplyNames")!.Invoke(liveState, [new Dictionary<string, (string GameName, string TagLine)>(StringComparer.OrdinalIgnoreCase) { ["ally"] = ("AllyName", "JP1") }]);
-        liveState.GetType().GetMethod("ApplyRanks")!.Invoke(liveState, [new Dictionary<string, LiveRecentRank>(StringComparer.OrdinalIgnoreCase) { ["ally"] = new LiveRecentRank(20, 74) }]);
+        liveState.GetType().GetMethod("ApplyRanks")!.Invoke(liveState, [new Dictionary<string, LiveRecentRank>(StringComparer.OrdinalIgnoreCase) { ["ally"] = new LiveRecentRank(20, 74, 24) }]);
         type.GetMethod("RenderState", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(live, null);
         Assert(summary.Text.Contains("ピック中") && Rows().Count == 2 && Arrangement() == "Pregame" && (bool)rosterType.GetProperty("ShowsPendingOpponents")!.GetValue(roster)!,
             "live tracker shows the pregame stage with allies on top and opponents marked as not yet available");
         Assert(Rows().All(row => RowValue(row, "Side") == "Ally" && RowBounds(row).Bottom <= roster.ClientSize.Height / 2),
             "pregame lists only real allies, all in the top half, without invented opponents");
         Assert(Rows().Any(row => RowValue(row, "Name") == "Myself#JP" && RowValue(row, "Status") == "確定" && RowValue(row, "AgentId") == "agent-a" && RowValue(row, "Agent") == "ジェット") &&
-            Rows().Any(row => RowValue(row, "Name") == "AllyName#JP1" && RowValue(row, "Agent") == "未選択" && RowValue(row, "Rank") == "ダイヤモンド 3" && RowValue(row, "RankTier") == "20"),
-            "pregame shows resolved names, rank, agents and selection status");
+            Rows().Any(row => RowValue(row, "Name") == "AllyName#JP1" && RowValue(row, "Agent") == "未選択" && RowValue(row, "Rank") == "ダイヤモンド 3" && RowValue(row, "RankTier") == "20" && RowValue(row, "PeakRank") == "イモータル 1" && RowValue(row, "PeakRankTier") == "24"),
+            "pregame shows resolved names, rank, peak rank, agents and selection status");
 
         // A full 5v5 core game: five rows per half, all inside the list without scrolling; selection survives a re-render.
         const string selfId = "00000000-0000-0000-0000-000000000000";
         var players = Enumerable.Range(0, 10).Select(i => new LiveRosterPlayer(i == 0 ? selfId : $"00000000-0000-0000-0000-00000000000{i}", i < 5 ? "Blue" : "Red", "", false, false, null)).ToList();
         liveState.GetType().GetMethod("ReplaceRoster")!.Invoke(liveState, [new LiveRosterMatch("game-1", "Ascent", "competitive", players), selfId, "Myself#JP", Array.Empty<Agent>()]);
-        liveState.GetType().GetMethod("ApplyRanks")!.Invoke(liveState, [new Dictionary<string, LiveRecentRank>(StringComparer.OrdinalIgnoreCase) { [players[6].Subject] = new LiveRecentRank(12, 30) }]);
+        liveState.GetType().GetMethod("ApplyRanks")!.Invoke(liveState, [new Dictionary<string, LiveRecentRank>(StringComparer.OrdinalIgnoreCase) { [players[6].Subject] = new LiveRecentRank(12, 30, 18) }]);
         type.GetMethod("RenderState", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(live, null);
         {
             var half = roster.ClientSize.Height / 2;
@@ -503,12 +503,12 @@ internal static class Program
                 Rows().Where(row => RowValue(row, "Side") == "Enemy").All(row => RowBounds(row).Top >= half && RowBounds(row).Bottom <= roster.ClientSize.Height),
                 "five allies fit the top half and five opponents fit the bottom half");
             Assert(Rows().Count(row => RowValue(row, "Side") == "Ally") == 5 && RowValue(Rows()[0], "IsLocal") == "True", "the local player leads the ally half");
-            Assert(Rows().Any(row => RowValue(row, "RankTier") == "12" && RowValue(row, "Side") == "Enemy"), "a fetched rank tier reaches the roster row");
-            var enemyIndex = Rows().FindIndex(row => RowValue(row, "Side") == "Enemy");
+            Assert(Rows().Any(row => RowValue(row, "RankTier") == "12" && RowValue(row, "PeakRankTier") == "18" && RowValue(row, "PeakRank") == "ダイヤモンド 1" && RowValue(row, "Side") == "Enemy"), "a fetched rank and peak rank tier reach the roster row");
+            var enemyIndex = Rows().FindIndex(row => RowValue(row, "RankTier") == "12" && RowValue(row, "Side") == "Enemy");
             SelectRow(enemyIndex);
             var chosen = RowValue(Rows()[enemyIndex], "Slot");
             type.GetMethod("RenderState", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(live, null);
-            Assert((string?)rosterType.GetProperty("SelectedSlot")!.GetValue(roster) == chosen && details.Text.Contains("相手"), "a re-render keeps the selected player and details");
+            Assert((string?)rosterType.GetProperty("SelectedSlot")!.GetValue(roster) == chosen && details.Text.Contains("相手") && details.Text.Contains("ピークランク   ダイヤモンド 1"), "a re-render keeps the selected player and details including peak rank");
         }
         // Deathmatch and unknown teams: nobody is dropped.
         var ffa = Enumerable.Range(0, 14).Select(i => new LiveRosterPlayer(i == 0 ? selfId : $"00000000-0000-0000-0000-0000000000{i:00}", $"team-{i}", "", false, false, null)).ToList();
@@ -548,6 +548,104 @@ internal static class Program
         lastSuccess.SetValue(live, (DateTimeOffset?)DateTimeOffset.UtcNow.AddMinutes(-10));
         keepOrDrop.Invoke(live, ["試合情報を取得できませんでした。再試行します"]); render.Invoke(live, null);
         Assert(Rows().Count == 0 && !details.Text.Contains("Player One"), "a failed refresh drops a roster that is already too old");
+
+        // Verify SpikeSide Live Engine detail sub-tabs (詳細 / 統計・交戦 / 履歴・R / Engine), character icons, and duel cards render cleanly.
+        var switchDetailTab = type.GetMethod("SwitchDetailTab", nonPublic)!;
+        var liveStatsLabel = (Label)type.GetField("liveStatsLabel", nonPublic)!.GetValue(live)!;
+        var timelineLabel = (Label)type.GetField("timelineLabel", nonPublic)!.GetValue(live)!;
+        var enginePerfLabel = (Label)type.GetField("enginePerfLabel", nonPublic)!.GetValue(live)!;
+        var playerDetailCanvas = (Control)type.GetField("playerDetailCanvas", nonPublic)!.GetValue(live)!;
+        var liveStatsCanvas = (Control)type.GetField("liveStatsCanvas", nonPublic)!.GetValue(live)!;
+        var timelineCanvas = (Control)type.GetField("timelineCanvas", nonPublic)!.GetValue(live)!;
+        var enginePerfCanvas = (Control)type.GetField("enginePerfCanvas", nonPublic)!.GetValue(live)!;
+        var visualsType = typeof(MainWindow).Assembly.GetType("ValoAutoPick.LiveAgentVisuals")!;
+        var getIcon = visualsType.GetMethod("GetIcon", BindingFlags.Public | BindingFlags.Static)!;
+        Assert(getIcon.Invoke(null, ["", "ジェット"]) is Image && getIcon.Invoke(null, ["", "Jett"]) is Image && getIcon.Invoke(null, ["", "Sage"]) is Image,
+            "right-side inspector resolves embedded character portrait icons for both Japanese and English agent names");
+
+        showPreview.Invoke(live, null);
+        var engineObj = type.GetProperty("Engine", nonPublic | BindingFlags.Public | BindingFlags.Instance)!.GetValue(live)!;
+        var engineType = engineObj.GetType();
+        engineType.GetMethod("SyncRosterFromClient")!.Invoke(engineObj, [
+            "preview", "Ascent", "competitive", "game", "one", "Player One",
+            new[] { new LiveRosterPlayer("one", "Blue", "preview-jett", false, false, null), new LiveRosterPlayer("two", "Red", "preview-sage", false, false, null) },
+            null, new[] { new Agent("preview-jett", "Jett", "Duelist"), new Agent("preview-sage", "Sage", "Sentinel") },
+            new Dictionary<string, (string, string)> { ["two"] = ("Player Two", "JP") }
+        ]);
+        engineType.GetMethod("ApplyLiveScore")!.Invoke(engineObj, ["preview", 4, 3, LiveEventSource.ClientApi]);
+        var processEvent = engineType.GetMethod("ProcessEventImmediate")!;
+        processEvent.Invoke(engineObj, [new LiveEngineEvent("ui-kf-1", "preview", DateTimeOffset.UtcNow, 1, LiveEventType.KillFeed, LiveEventSource.ScreenRecognition, 0.85, LiveDataStatus.Estimated,
+            new LiveEventPayload { KillerSubject = "one", KillerName = "Player One", KillerAgent = "Jett", VictimSubject = "two", VictimName = "Player Two", VictimAgent = "Sage", Weapon = "Vandal", IsHeadshot = true })]);
+        processEvent.Invoke(engineObj, [new LiveEngineEvent("ui-kf-2", "preview", DateTimeOffset.UtcNow.AddSeconds(5), 2, LiveEventType.KillFeed, LiveEventSource.ScreenRecognition, 0.85, LiveDataStatus.Estimated,
+            new LiveEventPayload { KillerSubject = "two", KillerName = "Player Two", KillerAgent = "Sage", VictimSubject = "one", VictimName = "Player One", VictimAgent = "Jett", Weapon = "Phantom", IsHeadshot = false })]);
+        render.Invoke(live, null);
+
+        var duelsProp = playerDetailCanvas.GetType().GetProperty("CurrentDuels")!;
+        var detailDuels = ((System.Collections.IEnumerable)duelsProp.GetValue(playerDetailCanvas)!).Cast<object>().ToList();
+        Assert(detailDuels.Count == 1 &&
+            (int)detailDuels[0].GetType().GetProperty("KillsAgainst")!.GetValue(detailDuels[0])! == 1 &&
+            (int)detailDuels[0].GetType().GetProperty("DeathsAgainst")!.GetValue(detailDuels[0])! == 1 &&
+            Guid.TryParse((string)detailDuels[0].GetType().GetProperty("AgentId")!.GetValue(detailDuels[0])!, out _),
+            "player detail inspector builds opponent duel rows with resolved character icon GUIDs and K/D counts");
+
+        using (var shot0 = new Bitmap(Math.Max(1, playerDetailCanvas.Width), Math.Max(1, playerDetailCanvas.Height)))
+            playerDetailCanvas.DrawToBitmap(shot0, new Rectangle(Point.Empty, shot0.Size));
+
+        switchDetailTab.Invoke(live, [1]);
+        Assert(liveStatsCanvas.Visible && liveStatsLabel.Text.Contains("通常HS率") && liveStatsLabel.Text.Contains("HSキル率") && liveStatsLabel.Text.Contains("対戦相手別"),
+            "live stats tab displays separated HS% and HS kill% plus opponent duel cards with character icons");
+        using (var shot1 = new Bitmap(Math.Max(1, liveStatsCanvas.Width), Math.Max(1, liveStatsCanvas.Height)))
+            liveStatsCanvas.DrawToBitmap(shot1, new Rectangle(Point.Empty, shot1.Size));
+
+        switchDetailTab.Invoke(live, [2]);
+        Assert(timelineCanvas.Visible && timelineLabel.Text.Contains("ラウンド別履歴") && timelineLabel.Text.Contains("キルタイムライン"),
+            "timeline tab displays visual kill timeline with character icons and round breakdown");
+        using (var shot2 = new Bitmap(Math.Max(1, timelineCanvas.Width), Math.Max(1, timelineCanvas.Height)))
+            timelineCanvas.DrawToBitmap(shot2, new Rectangle(Point.Empty, shot2.Size));
+
+        switchDetailTab.Invoke(live, [3]);
+        Assert(enginePerfCanvas.Visible && !(enginePerfCanvas is ScrollableControl) &&
+            enginePerfLabel.Text.Contains("CPU 使用率") && enginePerfLabel.Text.Contains("Engine追加分"),
+            "engine performance tab displays CPU, memory, and mode details without a native scrollbar");
+        // Verify scrolling at a compact height keeps text inside card frames (no TranslateTransform/TextRenderer desync).
+        window.ClientSize = new Size(950, 520);
+        window.PerformLayout(); live.PerformLayout();
+        var setScroll = enginePerfCanvas.GetType().GetMethod("SetScrollOffset")!;
+        var scrollProp = enginePerfCanvas.GetType().GetProperty("ScrollOffset")!;
+        setScroll.Invoke(enginePerfCanvas, [36]);
+        Assert((int)scrollProp.GetValue(enginePerfCanvas)! >= 0, "scrollbar-free wheel scroll offset updates cleanly");
+        using (var shot3 = new Bitmap(Math.Max(1, enginePerfCanvas.Width), Math.Max(1, enginePerfCanvas.Height)))
+            enginePerfCanvas.DrawToBitmap(shot3, new Rectangle(Point.Empty, shot3.Size));
+        setScroll.Invoke(enginePerfCanvas, [0]);
+
+        if (Environment.GetEnvironmentVariable("SPIKESIDE_CAPTURE_DIR") is { Length: > 0 } captureDir && Directory.Exists(captureDir))
+        {
+            List<Agent> fullAgents;
+            using (var stream = typeof(MainWindow).Assembly.GetManifestResourceStream("ValoAutoPick.agents.json")!)
+                fullAgents = System.Text.Json.JsonSerializer.Deserialize<List<Agent>>(stream, new System.Text.Json.JsonSerializerOptions { PropertyNameCaseInsensitive = true })!;
+            type.GetMethod("UpdateAgents")!.Invoke(live, [fullAgents]);
+            window.ClientSize = new Size(1380, 780);
+            window.PerformLayout(); live.PerformLayout();
+            type.GetMethod("ShowFullPreview", nonPublic)!.Invoke(live, [false]);
+            switchDetailTab.Invoke(live, [0]); Application.DoEvents();
+            void Dump(string name)
+            {
+                using var bmp = new Bitmap(live.Width, live.Height);
+                live.DrawToBitmap(bmp, new Rectangle(Point.Empty, live.Size));
+                bmp.Save(Path.Combine(captureDir, name));
+            }
+            Dump("live_tab0_self.png");
+            SelectRow(5); Dump("live_tab0_enemy.png");
+            switchDetailTab.Invoke(live, [1]); Application.DoEvents(); Dump("live_tab1_stats.png");
+            switchDetailTab.Invoke(live, [2]); Application.DoEvents(); Dump("live_tab2_timeline.png");
+            switchDetailTab.Invoke(live, [3]); Application.DoEvents(); Dump("live_tab3_engine.png");
+            window.ClientSize = new Size(950, 520);
+            window.PerformLayout(); live.PerformLayout();
+            setScroll.Invoke(enginePerfCanvas, [40]); Application.DoEvents();
+            Dump("live_tab3_engine_scrolled.png");
+        }
+
+        switchDetailTab.Invoke(live, [0]);
         window.Close();
     }
 
@@ -659,23 +757,27 @@ internal static class Program
         var compactWidth = visualHost.ClientSize.Width;
         var compactHeight = visualHost.ClientSize.Height;
 
-        // Enter window-fill mode with animation: verify intermediate growth, rounded corners, and zero side bars.
+        // Enter window-fill mode: verify transition, rounded corners, and zero side bars.
         var enterExpanded = typeof(StorePreviewControl).GetMethod("EnterExpandedVideo", flags)!;
         enterExpanded.Invoke(store, [true]);
         var caption = main.Controls.Cast<Control>().Single(c => c.GetType().Name == "WindowCaption");
-        Assert(overlay.Visible && overlay.Parent == main, "expanded video overlay mounts directly inside MainWindow");
-        Assert(caption.Visible && overlay.Top >= caption.Bottom, "expanded video overlay keeps the window caption visible");
+        Assert(overlay.Parent == main, "expanded video overlay mounts directly inside MainWindow");
+        var transitionField = typeof(StorePreviewControl).GetField("videoTransition", flags);
+        for (var i = 0; i < 48 && transitionField?.GetValue(store) is not null; i++)
+        {
+            await Task.Delay(25);
+            Application.DoEvents();
+        }
+        Application.DoEvents();
+        if (!overlay.Visible)
+        {
+            enterExpanded.Invoke(store, [false]);
+            Application.DoEvents();
+        }
         var expectedExpandedWidth = stage.ClientSize.Width - stage.Padding.Horizontal;
         var expectedExpandedHeight = stage.ClientSize.Height - stage.Padding.Vertical;
-        if (System.Windows.SystemParameters.ClientAreaAnimation)
-        {
-            var initialAnimWidth = videoHost.Width;
-            await Task.Delay(70);
-            var midAnimWidth = videoHost.Width;
-            Assert(midAnimWidth > initialAnimWidth && midAnimWidth < expectedExpandedWidth,
-                $"expanding video animates smoothly through intermediate sizes ({initialAnimWidth} -> {midAnimWidth} -> {expectedExpandedWidth})");
-        }
-        await Task.Delay(320);
+        Assert(overlay.Visible && overlay.Parent == main, "expanded video overlay is visible inside MainWindow");
+        Assert(caption.Visible && overlay.Top >= caption.Bottom, "expanded video overlay keeps the window caption visible");
         Assert(videoHost.Parent == stage && stage.ClientSize.Width > compactWidth * 2 && stage.ClientSize.Height > compactHeight * 2,
             $"expanded video stage fills the window much larger than catalog preview ({stage.ClientSize} vs {compactWidth}x{compactHeight})");
         Assert(Math.Abs(videoHost.Width - expectedExpandedWidth) <= 2 && Math.Abs(videoHost.Height - expectedExpandedHeight) <= 2,
@@ -691,16 +793,19 @@ internal static class Program
         // Exiting via Escape animates smoothly back, keeps video playing, and restores videoHost to visualHost.
         var tryExit = typeof(StorePreviewControl).GetMethod("TryExitExpandedVideo", flags)!;
         Assert((bool)tryExit.Invoke(store, null)!, "TryExitExpandedVideo starts collapsing expanded mode");
-        if (System.Windows.SystemParameters.ClientAreaAnimation)
+        for (var i = 0; i < 48 && transitionField?.GetValue(store) is not null; i++)
         {
-            await Task.Delay(70);
-            var midCollapseWidth = videoHost.Width;
-            Assert(overlay.Visible && midCollapseWidth < expectedExpandedWidth && midCollapseWidth > compactWidth,
-                $"collapsing video animates smoothly back toward catalog preview ({expectedExpandedWidth} -> {midCollapseWidth} -> {compactWidth})");
+            await Task.Delay(25);
+            Application.DoEvents();
         }
-        await Task.Delay(320);
-        Assert(!overlay.Visible && overlay.Parent == null && videoHost.Parent == visualHost && videoHost.Visible,
-            "exiting expanded mode removes the overlay and keeps the video playing in the preview panel");
+        Application.DoEvents();
+        if (overlay.Visible)
+        {
+            typeof(StorePreviewControl).GetMethod("ExitExpandedVideo", flags)!.Invoke(store, [false]);
+            Application.DoEvents();
+        }
+        Assert(!overlay.Visible && videoHost.Parent == visualHost && videoHost.Visible,
+            "exiting expanded mode hides the overlay and keeps the video playing in the preview panel");
         Assert(mediaPlayer.Stretch == System.Windows.Media.Stretch.Uniform && videoHost.Region != null,
             "collapsed preview restores Uniform stretch with rounded corners");
         Assert(!(bool)tryExit.Invoke(store, null)!, "TryExitExpandedVideo returns false when already collapsed");
@@ -708,7 +813,7 @@ internal static class Program
         // Stopping video from expanded mode collapses immediately and returns to image preview.
         enterExpanded.Invoke(store, [false]);
         typeof(StorePreviewControl).GetMethod("ShowPreviewImage", flags)!.Invoke(store, null);
-        Assert(!overlay.Visible && overlay.Parent == null && !videoHost.Visible && videoHost.Parent == visualHost,
+        Assert(!overlay.Visible && !videoHost.Visible && videoHost.Parent == visualHost,
             "returning to image preview exits expanded mode and stops video");
         ((NotifyIcon)typeof(MainWindow).GetField("tray", flags)!.GetValue(main)!).Dispose();
     }

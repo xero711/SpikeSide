@@ -396,7 +396,20 @@ public sealed class RiotApi : IGameApi, IQueueApi, ILiveTrackerSource, IDisposab
         EnsurePlayerDataSession(current);
         using var result = await Request(HttpMethod.Get, $"/mmr/v1/players/{subject}/competitiveupdates?startIndex=0&endIndex=1&queue=competitive",
             true, ct, playerData: true, sessionSnapshot: current, invalidateOnForbidden: false);
-        return result is null ? null : LiveRecentRank.Parse(result.RootElement);
+        JsonDocument? mmr = null;
+        try
+        {
+            mmr = await Request(HttpMethod.Get, $"/mmr/v1/players/{subject}",
+                true, ct, playerData: true, sessionSnapshot: current, invalidateOnForbidden: false);
+        }
+        catch (Exception e) when (e is ApiException or HttpRequestException or IOException or JsonException)
+        {
+            // Keep the recent competitive update even if the full seasonal MMR summary is unavailable.
+        }
+        using (mmr)
+        {
+            return result is null && mmr is null ? null : LiveRecentRank.Parse(result?.RootElement ?? default, mmr?.RootElement);
+        }
     }
     public async Task<RiotMatchHistoryPage> GetMatchHistory(int startIndex, int pageSize, CancellationToken ct, string? queue = null)
     {

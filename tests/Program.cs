@@ -456,17 +456,25 @@ tests.Add(("live player name lookup batches IDs and parses Riot IDs", async () =
 }));
 tests.Add(("live tracker parses and displays the most recent competitive rank", async () => {
     const string subject = "11111111-1111-1111-1111-111111111111";
-    var transport = new Transport { RankResponse = """{"Matches":[{"TierAfterUpdate":20,"RankedRatingAfterUpdate":74}]}""" };
+    var transport = new Transport
+    {
+        RankResponse = """{"Matches":[{"TierAfterUpdate":20,"RankedRatingAfterUpdate":74}]}""",
+        MmrResponse = """{"QueueSkills":{"competitive":{"SeasonalInfoBySeasonID":{"season-1":{"CompetitiveTier":21,"WinsByTier":{"21":4,"23":2}}}}}}"""
+    };
     using var api = new RiotApi(transport);
     await api.Login(new AuthResult("fake-access", "fake-id", now.AddHours(1)), "ap", default);
     var rank = await api.GetPlayerRecentRank(subject, default);
     Equal("ダイヤモンド 3", rank!.DisplayName); Equal<int?>(74, rank.Rating);
+    Equal("アセンダント 3", rank.PeakDisplayName); Equal<int?>(23, rank.EffectivePeakTier);
     Equal(true, transport.Calls.Any(call => call.Uri.AbsolutePath == $"/mmr/v1/players/{subject}/competitiveupdates" && call.Uri.Query.Contains("endIndex=1")));
+    Equal(true, transport.Calls.Any(call => call.Uri.AbsolutePath == $"/mmr/v1/players/{subject}"));
     var state = new LiveMatchState();
     state.ReplacePregame(new MatchSnapshot("match", "character_select_active", [new Player(subject, "", "")]), subject, "self", []);
     state.ApplyRanks(new Dictionary<string, LiveRecentRank>(StringComparer.OrdinalIgnoreCase) { [subject] = rank });
     Equal("ダイヤモンド 3", LiveMatchState.Text(state.Players["0"], "rank")); Equal("74", LiveMatchState.Text(state.Players["0"], "rank_rr"));
     Equal("20", LiveMatchState.Text(state.Players["0"], "rank_tier"));
+    Equal("アセンダント 3", LiveMatchState.Text(state.Players["0"], "peak_rank"));
+    Equal("23", LiveMatchState.Text(state.Players["0"], "peak_rank_tier"));
     using var missing = System.Text.Json.JsonDocument.Parse("""{"Matches":[]}"""); Equal<LiveRecentRank?>(null, LiveRecentRank.Parse(missing.RootElement));
     using var malformed = System.Text.Json.JsonDocument.Parse("""{"Matches":[{"TierAfterUpdate":"bad"}]}"""); Equal<LiveRecentRank?>(null, LiveRecentRank.Parse(malformed.RootElement));
 }));
@@ -477,9 +485,15 @@ tests.Add(("final match results replace the live roster values only for the same
      "players":[{"subject":"{{{self}}}","teamId":"Blue","stats":{"score":4800,"kills":21,"deaths":12,"assists":5,"roundsPlayed":20}},
                 {"subject":"{{{enemy}}}","teamId":"Red","stats":{"score":3000,"kills":10,"deaths":18,"assists":2,"roundsPlayed":20}}],
      "teams":[{"teamId":"Blue","won":true,"roundsWon":13,"roundsPlayed":20},{"teamId":"Red","won":false,"roundsWon":7,"roundsPlayed":20}],
-     "roundResults":[]}
+     "roundResults":[{"roundNum":0,"winningTeam":"Blue"},{"roundNum":1,"winningTeam":"Red"}]}
     """;
     var analysis = MatchAnalyticsEngine.Analyze(MatchDetailsParser.Parse(json).Match ?? throw new Exception("Match did not parse"));
+    // Team Deathmatch reports at most one round: per-round ACS would be the whole match's score, so it is left out.
+    var roundless = MatchAnalyticsEngine.Analyze(MatchDetailsParser.Parse(json.Replace("""{"roundNum":0,"winningTeam":"Blue"},{"roundNum":1,"winningTeam":"Red"}""", """{"roundNum":0,"winningTeam":"Blue"}""")).Match!);
+    var tdm = new LiveMatchState();
+    tdm.ReplaceRoster(new LiveRosterMatch(match, "Ascent", "", [new LiveRosterPlayer(self, "Blue", "", false, false, null)]), self, "self", []);
+    Equal(true, tdm.ApplyFinalStats(roundless, self));
+    Equal("21", LiveMatchState.Text(tdm.Players["0"], "kills")); Equal("", LiveMatchState.Text(tdm.Players["0"], "acs")); Equal("", LiveMatchState.Text(tdm.Players["0"], "adr"));
     var state = new LiveMatchState();
     state.ReplaceRoster(new LiveRosterMatch(match, "Ascent", "", [new LiveRosterPlayer(self, "Blue", "", false, false, null), new LiveRosterPlayer(enemy, "Red", "", false, false, null)]), self, "self", []);
     state.MarkEnded();
@@ -1582,6 +1596,288 @@ tests.Add(("agent and map choices survive a catalogue refresh without being repl
     Equal(CatalogD, saved.AgentId); Equal(2, saved.MapAgents.Count);
     return Task.CompletedTask;
 }));
+tests.Add(("SpikeSide Live Engine parses ShooterGame.log incrementally and handles log rotation and truncation", () => {
+    var tempDir = Path.Combine(Path.GetTempPath(), "SpikeSide-LogProviderTest-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(tempDir);
+    var logFile = Path.Combine(tempDir, "ShooterGame.log");
+    try {
+        var events = new List<LiveEngineEvent>();
+        File.WriteAllText(logFile,
+            "[2026.11.25-17.50.10:100][  0]LogPlatformSessionManager: Loopstate changed from MENUS to PREGAME\n" +
+            "[2026.11.25-17.50.12:200][  0]LogRNetVoiceManager: Joining Team Voice Room 11111111-2222-3333-4444-555555555555-tm2 after retrieving match token\n" +
+            "[2026.11.25-17.51.00:300][  0]LogPlatformSessionManager: Loopstate changed from PREGAME to INGAME\n" +
+            "[2026.11.25-17.51.05:400][  0]LogMapLoadModel: Update: [Map Name: Jam | Changed: TRUE]\n");
+        using var provider = new ShooterLogProvider(logFile, initialTailBytes: 65536);
+        provider.Start(events.Add);
+        provider.Stop();
+        Equal(true, events.Any(e => e.EventType == LiveEventType.MatchStarted && e.MatchId == "11111111-2222-3333-4444-555555555555" && e.Payload.TeamId == "Red"));
+        Equal(true, events.Any(e => e.EventType == LiveEventType.LoopStateChanged && e.Payload.LoopState == "INGAME"));
+        var countBeforeAppend = events.Count;
+
+        // Append round start, spike interaction, owner-dead hint, and round end; only appended lines must be parsed.
+        provider.Start(events.Add);
+        File.AppendAllText(logFile,
+            "[2026.11.25-17.51.30:000][  0]LogShooterGameState: Warning: Gameplay started at local time 45.000000 (server time 45.292187)\n" +
+            "[2026.11.25-17.51.45:000][  0]LogAbilitySystem: Warning: InternalOnActiveGameplayEffectAdded BountyHunter_PC_C_2147389930 BombInteractionBuff_C\n" +
+            "[2026.11.25-17.51.50:000][  0]LogAbilitySystem: Warning: InternalOnActiveGameplayEffectAdded GameObject_Gumshoe_4_TripWire_C_1 Debuff_Disabled_OwnerDead_C\n" +
+            "[2026.11.25-17.52.00:000][  0]LogShooterGameState: Warning: AShooterGameState::OnRoundEnded for round '0'\n");
+        provider.ReadIncremental();
+        Equal(true, events.Count > countBeforeAppend);
+        Equal(true, events.Any(e => e.EventType == LiveEventType.RoundPhaseChanged && e.Payload.RoundPhase == LiveRoundPhase.Combat));
+        Equal(true, events.Any(e => e.EventType == LiveEventType.SpikeInteraction && e.Payload.KillerAgent == "フェイド"));
+        Equal(true, events.Any(e => e.EventType == LiveEventType.AgentDeathHint && e.Payload.VictimAgent == "サイファー" && e.DataStatus == LiveDataStatus.Estimated));
+        Equal(true, events.Any(e => e.EventType == LiveEventType.RoundEnded && e.Round == 1 && e.DataStatus == LiveDataStatus.Confirmed));
+
+        // Truncate/rotate file (shorter than previous offset) and verify recovery.
+        var beforeRotate = events.Count;
+        File.WriteAllText(logFile, "[2026.11.25-18.00.00:000][  0]LogGameFlowStateManager: [PlatformTime: 1.0] Broadcasting state changed to MainMenu\n");
+        provider.ReadIncremental();
+        Equal(true, events.Skip(beforeRotate).Any(e => e.EventType == LiveEventType.LoopStateChanged && e.Payload.LoopState == "MENUS"));
+    } finally { if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true); }
+    return Task.CompletedTask;
+}));
+tests.Add(("Live Engine keeps the client's match when another source carries a stale match ID, and keeps a new match's opponents", () => {
+    var tempDir = Path.Combine(Path.GetTempPath(), "SpikeSide-LiveMatchIdTest-" + Guid.NewGuid().ToString("N"));
+    try {
+        using var engine = new SpikeSideLiveEngine(new LiveSessionStore(tempDir), valorantRunningCheck: () => true, includeDefaultProviders: false);
+        const string current = "aaaaaaaa-1111-1111-1111-111111111111", stale = "bbbbbbbb-2222-2222-2222-222222222222", next = "cccccccc-3333-3333-3333-333333333333";
+        const string self = "11111111-1111-1111-1111-111111111111", enemy = "99999999-1111-1111-1111-111111111111", enemy2 = "99999999-2222-2222-2222-222222222222";
+        var agents = new[] { new Agent("add6443a-41bd-e414-f6ad-e58d267f4e95", "ジェット", "デュエリスト") };
+        var noNames = new Dictionary<string, (string, string)>();
+        engine.SyncRosterFromClient(current, "Ascent", "competitive", "game", self, "Me#JP",
+            [new LiveRosterPlayer(self, "Red", agents[0].Id, false, false, null), new LiveRosterPlayer(enemy, "Blue", agents[0].Id, false, false, null)], null, agents, noNames);
+        // The opponents of the match are registered on the very first sync, not only on the next poll.
+        Equal(1, engine.Snapshot.Opponents.Count);
+        engine.ApplyLiveScore(current, 3, 2);
+        // A log event still tagged with the previous match must not wipe the session.
+        engine.ProcessEventImmediate(new LiveEngineEvent("log-stale", stale, DateTimeOffset.UtcNow, 9, LiveEventType.RoundPhaseChanged, LiveEventSource.ShooterLog, 1.0,
+            LiveDataStatus.Confirmed, new LiveEventPayload { RoundPhase = LiveRoundPhase.Combat }));
+        Equal(current, engine.Snapshot.MatchId); Equal(true, engine.Snapshot.Score.HasValue); Equal(1, engine.Snapshot.Opponents.Count);
+        // Events for the current match from the same source still apply.
+        engine.ProcessEventImmediate(new LiveEngineEvent("log-current", current, DateTimeOffset.UtcNow, 6, LiveEventType.RoundPhaseChanged, LiveEventSource.ShooterLog, 1.0,
+            LiveDataStatus.Confirmed, new LiveEventPayload { RoundPhase = LiveRoundPhase.Buy }));
+        Equal(LiveRoundPhase.Buy, engine.Snapshot.RoundPhase);
+        // The client moving to a new match does reset it, and that match's opponents are kept.
+        engine.SyncRosterFromClient(next, "Bind", "competitive", "game", self, "Me#JP",
+            [new LiveRosterPlayer(self, "Red", agents[0].Id, false, false, null), new LiveRosterPlayer(enemy2, "Blue", agents[0].Id, false, false, null)], null, agents, noNames);
+        Equal(next, engine.Snapshot.MatchId); Equal(false, engine.Snapshot.Score.HasValue);
+        Equal(enemy2, engine.Snapshot.Opponents.Single().PlayerId);
+    } finally { if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true); }
+    return Task.CompletedTask;
+}));
+tests.Add(("live state carries round progress and the local player's live K/D/A until final results replace them", () => {
+    const string match = "22222222-2222-2222-2222-222222222222", self = "11111111-1111-1111-1111-111111111111", enemy = "33333333-3333-3333-3333-333333333333";
+    var state = new LiveMatchState();
+    state.ReplaceRoster(new LiveRosterMatch(match, "Ascent", "", [new LiveRosterPlayer(self, "Blue", "", false, false, null), new LiveRosterPlayer(enemy, "Red", "", false, false, null)]), self, "Me#JP", []);
+    state.SetRoundProgress(7, "combat", "attack");
+    Equal("7", state.Values["round_number"]); Equal("combat", state.Values["round_phase"]); Equal("attack", state.Values["team_side"]);
+    state.SetRoundProgress(null, "", "");
+    Equal(false, state.Values.ContainsKey("round_number") || state.Values.ContainsKey("round_phase") || state.Values.ContainsKey("team_side"));
+    state.SetLocalLiveKda(self, 5, 2, null, estimated: true);
+    var me = state.Players.Values.First(p => LiveMatchState.Text(p, "player_id") == self);
+    var other = state.Players.Values.First(p => LiveMatchState.Text(p, "player_id") == enemy);
+    Equal("5", LiveMatchState.Text(me, "kills")); Equal("", LiveMatchState.Text(me, "assists")); Equal("true", LiveMatchState.Text(me, "kda_estimated"));
+    Equal("", LiveMatchState.Text(other, "kills"));
+    var json = $$$"""
+    {"matchInfo":{"matchId":"{{{match}}}","queueID":"competitive"},
+     "players":[{"subject":"{{{self}}}","teamId":"Blue","stats":{"score":4000,"kills":20,"deaths":10,"assists":4,"roundsPlayed":20}},
+                {"subject":"{{{enemy}}}","teamId":"Red","stats":{"score":3000,"kills":10,"deaths":20,"assists":2,"roundsPlayed":20}}],
+     "teams":[{"teamId":"Blue","won":true,"roundsWon":13,"roundsPlayed":20},{"teamId":"Red","won":false,"roundsWon":7,"roundsPlayed":20}],
+     "roundResults":[]}
+    """;
+    Equal(true, state.ApplyFinalStats(MatchAnalyticsEngine.Analyze(MatchDetailsParser.Parse(json).Match!), self));
+    Equal("20", LiveMatchState.Text(me, "kills")); Equal("", LiveMatchState.Text(me, "kda_estimated"));
+    return Task.CompletedTask;
+}));
+tests.Add(("SpikeSide Live Engine deduplicates events, separates HS% from HS Kill %, and never fakes missing values as zero", () => {
+    var tempDir = Path.Combine(Path.GetTempPath(), "SpikeSide-LiveStatsTest-" + Guid.NewGuid().ToString("N"));
+    try {
+        using var engine = new SpikeSideLiveEngine(new LiveSessionStore(tempDir), valorantRunningCheck: () => true, includeDefaultProviders: false);
+        using var mock = new MockLiveEventProvider();
+        engine.AddProvider(mock);
+        const string matchId = "22222222-3333-4444-5555-666666666666";
+        const string selfId = "11111111-1111-1111-1111-111111111111";
+        const string enemyJettId = "99999999-1111-1111-1111-111111111111";
+        const string enemyReynaId = "99999999-2222-2222-2222-222222222222";
+        var agents = new[] {
+            new Agent("add6443a-41bd-e414-f6ad-e58d267f4e95", "ジェット", "デュエリスト"),
+            new Agent("a3bfb853-43b2-7238-a4f1-ad90e9e46bcc", "レイナ", "デュエリスト")
+        };
+        engine.SyncRosterFromClient(matchId, "Ascent", "competitive", "game", selfId, "Player#JP1",
+            [new LiveRosterPlayer(selfId, "Red", agents[0].Id, false, false, 100),
+             new LiveRosterPlayer(enemyJettId, "Blue", agents[0].Id, false, false, 80),
+             new LiveRosterPlayer(enemyReynaId, "Blue", agents[1].Id, false, false, 90)],
+            null, agents, new Dictionary<string, (string, string)> { [enemyJettId] = ("EnemyJett", "JP"), [enemyReynaId] = ("EnemyReyna", "JP") });
+
+        // Before any kills or combat reports arrive, K/D/A, HS%, HS Kill %, ACS, ADR, KAST must be Unavailable (never 0).
+        var initial = engine.Snapshot;
+        Equal(false, initial.Kills.HasValue);
+        Equal(LiveDataStatus.Unavailable, initial.Kills.Status);
+        Equal("—", initial.Kills.Format(v => v.ToString()));
+        Equal(LiveDataStatus.Unavailable, initial.HeadshotPercent.Status);
+        Equal(LiveDataStatus.Unavailable, initial.HeadshotKillPercent.Status);
+        Equal(LiveDataStatus.Unavailable, initial.Acs.Status);
+        Equal(LiveDataStatus.Unavailable, initial.Adr.Status);
+        Equal(LiveDataStatus.Unavailable, initial.KastPercent.Status);
+
+        // Emit a killfeed headshot kill and a duplicate within 4s; duplicate must be suppressed.
+        var t0 = DateTimeOffset.UtcNow;
+        var kill1 = new LiveEngineEvent("kf-1", matchId, t0, 1, LiveEventType.KillFeed, LiveEventSource.ScreenRecognition, 0.75, LiveDataStatus.Estimated,
+            new LiveEventPayload { KillerSubject = selfId, KillerName = "SELF", VictimSubject = enemyJettId, VictimName = "EnemyJett#JP", VictimAgent = "ジェット", Weapon = "Vandal", IsHeadshot = true });
+        var kill1Dup = kill1 with { EventId = "kf-1-dup", Timestamp = t0.AddSeconds(1) };
+        var kill2 = new LiveEngineEvent("kf-2", matchId, t0.AddSeconds(5), 1, LiveEventType.KillFeed, LiveEventSource.ScreenRecognition, 0.75, LiveDataStatus.Estimated,
+            new LiveEventPayload { KillerSubject = selfId, KillerName = "SELF", VictimSubject = enemyReynaId, VictimName = "EnemyReyna#JP", VictimAgent = "レイナ", Weapon = "Vandal", IsHeadshot = false });
+        var death1 = new LiveEngineEvent("kf-3", matchId, t0.AddSeconds(9), 1, LiveEventType.KillFeed, LiveEventSource.ScreenRecognition, 0.75, LiveDataStatus.Estimated,
+            new LiveEventPayload { KillerSubject = enemyReynaId, KillerName = "EnemyReyna#JP", KillerAgent = "レイナ", VictimSubject = selfId, VictimName = "SELF", Weapon = "Phantom", IsHeadshot = false });
+
+        engine.ProcessEventImmediate(kill1);
+        engine.ProcessEventImmediate(kill1Dup);
+        engine.ProcessEventImmediate(kill2);
+        var snapAfterKills = engine.ProcessEventImmediate(death1);
+
+        Equal(2, snapAfterKills.Kills.Value);
+        Equal(1, snapAfterKills.Deaths.Value);
+        Equal(2.0, snapAfterKills.KdRatio.Value);
+        Equal(1, snapAfterKills.KillDiff.Value);
+        // Killfeed provides HS Kill % (1 of 2 kills = 50%), while standard Hit-based HS% MUST remain Unavailable!
+        Equal(true, snapAfterKills.HeadshotKillPercent.HasValue);
+        Equal(50.0, snapAfterKills.HeadshotKillPercent.Value);
+        Equal(false, snapAfterKills.HeadshotPercent.HasValue);
+        Equal(LiveDataStatus.Unavailable, snapAfterKills.HeadshotPercent.Status);
+
+        // Now emit a Combat Report with 1 head hit, 3 body hits, 0 leg hits (25% hit HS%) and 160 damage.
+        var cr = new LiveEngineEvent("cr-1", matchId, t0.AddSeconds(12), 1, LiveEventType.CombatReport, LiveEventSource.ScreenRecognition, 0.85, LiveDataStatus.Estimated,
+            new LiveEventPayload { DamageDealt = 160, DamageReceived = 140, HeadHits = 1, BodyHits = 3, LegHits = 0, TargetSubject = enemyJettId, Weapon = "Vandal" });
+        var snapAfterCr = engine.ProcessEventImmediate(cr);
+        Equal(true, snapAfterCr.HeadshotPercent.HasValue);
+        Equal(25.0, snapAfterCr.HeadshotPercent.Value);
+        Equal(50.0, snapAfterCr.HeadshotKillPercent.Value);
+        Equal(160, snapAfterCr.DamageDealt.Value);
+        Equal(140, snapAfterCr.DamageReceived.Value);
+
+        // Check Opponent Duel Matrix (Jett: 1K 0D +1; Reyna: 1K 1D 0)
+        var vsJett = snapAfterCr.Opponents.Single(o => o.PlayerId == enemyJettId);
+        var vsReyna = snapAfterCr.Opponents.Single(o => o.PlayerId == enemyReynaId);
+        Equal(1, vsJett.KillsAgainst); Equal(0, vsJett.DeathsAgainst); Equal(1, vsJett.Diff); Equal("Vandal", vsJett.TopWeapon);
+        Equal(1, vsReyna.KillsAgainst); Equal(1, vsReyna.DeathsAgainst); Equal(0, vsReyna.Diff);
+
+        // Check Round 1 stats (Attack side for Red team in round 1, FirstKill = true, MultiKill = 2)
+        engine.ApplyLiveScore(matchId, 1, 0, LiveEventSource.ClientWebSocket);
+        var snapRoundEnd = engine.Snapshot;
+        Equal((1, 0), snapRoundEnd.Score.Value);
+        Equal(2, snapRoundEnd.CurrentRound.Value);
+        var r1 = snapRoundEnd.Rounds.Single(r => r.RoundNumber == 1);
+        Equal(LiveTeamSide.Attack, r1.Side);
+        Equal(MatchOutcome.Win, r1.Outcome);
+        Equal(true, r1.FirstKill);
+        Equal(false, r1.FirstDeath);
+        Equal(2, r1.MultiKillCount);
+
+        // A scoreboard baseline must advance with later events and be replaced by a newer snapshot.
+        var scoreboard = new LiveEngineEvent("sb-1", matchId, t0.AddSeconds(20), 2, LiveEventType.ScoreboardSnapshot,
+            LiveEventSource.Mock, 1, LiveDataStatus.Confirmed, new LiveEventPayload { Kills = 5, Deaths = 2, Assists = 3 });
+        var baseline = engine.ProcessEventImmediate(scoreboard);
+        Equal(2.5, baseline.KdRatio.Value);
+        Equal(4.0, baseline.KdaRatio.Value);
+        var nextKill = kill1 with { EventId = "kf-after-scoreboard", Timestamp = t0.AddSeconds(25), Round = 2 };
+        var advanced = engine.ProcessEventImmediate(nextKill);
+        Equal(6, advanced.Kills.Value);
+        Equal(3.0, advanced.KdRatio.Value);
+        Equal(4.5, advanced.KdaRatio.Value);
+        Equal(LiveDataStatus.Estimated, advanced.KdaRatio.Status);
+        var updated = engine.ProcessEventImmediate(scoreboard with { EventId = "sb-2", Timestamp = t0.AddSeconds(30), Payload = new LiveEventPayload { Kills = 6, Deaths = 3, Assists = 4 } });
+        Equal(6, updated.Kills.Value);
+        Equal(3, updated.Deaths.Value);
+        Equal(4, updated.Assists.Value);
+        Equal(2.0, updated.KdRatio.Value);
+        var older = engine.ProcessEventImmediate(scoreboard with { EventId = "sb-old", Timestamp = t0.AddSeconds(22) });
+        Equal(6, older.Kills.Value);
+        Equal(3, older.Deaths.Value);
+    } finally { if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true); }
+    return Task.CompletedTask;
+}));
+tests.Add(("SpikeSide Live Engine recovers interrupted mid-match journal as Partial and upgrades to Confirmed on post-match details", () => {
+    var tempDir = Path.Combine(Path.GetTempPath(), "SpikeSide-RecoveryTest-" + Guid.NewGuid().ToString("N"));
+    try {
+        const string matchId = "77777777-8888-9999-aaaa-bbbbbbbbbbbb";
+        const string selfId = "11111111-1111-1111-1111-111111111111";
+        const string enemyId = "22222222-2222-2222-2222-222222222222";
+        var store = new LiveSessionStore(tempDir);
+        using (var firstEngine = new SpikeSideLiveEngine(store, valorantRunningCheck: () => true, includeDefaultProviders: false))
+        {
+            firstEngine.ProcessEventImmediate(new LiveEngineEvent("e1", matchId, DateTimeOffset.UtcNow, 3, LiveEventType.ScoreUpdated, LiveEventSource.ClientWebSocket, 1.0, LiveDataStatus.Confirmed,
+                new LiveEventPayload { AllyScore = 2, EnemyScore = 1, LoopState = "INGAME", MapId = "Ascent" }));
+            store.FlushBatch(firstEngine.Snapshot);
+        }
+
+        // Simulate restart mid-match: recovered events must restore score and mark session as Partial.
+        using var recoveredEngine = new SpikeSideLiveEngine(store, valorantRunningCheck: () => true, includeDefaultProviders: false);
+        recoveredEngine.Start();
+        var recoveredSnap = recoveredEngine.Snapshot;
+        Equal(matchId, recoveredSnap.MatchId);
+        Equal(true, recoveredSnap.StartedMidMatch);
+        Equal(LiveDataStatus.Partial, recoveredSnap.OverallStatus);
+        Equal((2, 1), recoveredSnap.Score.Value);
+
+        // Apply post-match analytics: promotes stats to Confirmed and archives completed session.
+        var postJson = $$"""
+        {"matchInfo":{"matchId":"{{matchId}}","mapId":"/Game/Maps/Ascent/Ascent","queueID":"competitive"},
+         "players":[{"subject":"{{selfId}}","gameName":"Self","tagLine":"JP","teamId":"Red","characterId":"add6443a-41bd-e414-f6ad-e58d267f4e95","stats":{"score":450,"kills":3,"deaths":1,"assists":1,"roundsPlayed":2} },
+                    {"subject":"{{enemyId}}","gameName":"Foe","tagLine":"JP","teamId":"Blue","characterId":"569fdd95-4d10-43ab-ca70-79becc718b46","stats":{"score":200,"kills":1,"deaths":3,"assists":0,"roundsPlayed":2} }],
+         "teams":[{"teamId":"Red","won":true,"roundsWon":2},{"teamId":"Blue","won":false,"roundsWon":0}],
+         "roundResults":[
+           {"roundNum":0,"winningTeam":"Red","playerStats":[
+             {"subject":"{{selfId}}","kills":[{"victim":"{{enemyId}}","roundTime":1000,"finishingDamage":{"damageType":"Weapon","damageItem":"Vandal"} }],
+              "damage":[{"receiver":"{{enemyId}}","damage":160,"headshots":1,"bodyshots":0,"legshots":0}]},
+             {"subject":"{{enemyId}}","damage":[]}]},
+           {"roundNum":1,"winningTeam":"Red","playerStats":[
+             {"subject":"{{selfId}}","kills":[{"victim":"{{enemyId}}","roundTime":1200,"finishingDamage":{"damageType":"Weapon","damageItem":"Vandal"} }],
+              "damage":[{"receiver":"{{enemyId}}","damage":140,"headshots":1,"bodyshots":3,"legshots":0}]},
+             {"subject":"{{enemyId}}","damage":[]}]}
+         ]}
+        """;
+        var analytics = MatchAnalyticsEngine.Analyze(MatchDetailsParser.Parse(postJson).Match!);
+        var finalSnap = recoveredEngine.ApplyPostMatchAnalytics(analytics, selfId, [new Agent("add6443a-41bd-e414-f6ad-e58d267f4e95", "ジェット", "デュエリスト"), new Agent("569fdd95-4d10-43ab-ca70-79becc718b46", "セージ", "センチネル")]);
+        Equal(LiveDataStatus.Confirmed, finalSnap.OverallStatus);
+        Equal(3, finalSnap.Kills.Value);
+        Equal(1, finalSnap.Deaths.Value);
+        Equal(225.0, finalSnap.Acs.Value);
+        Equal(150.0, finalSnap.Adr.Value);
+        Equal(100.0, finalSnap.KastPercent.Value);
+        Equal(40.0, finalSnap.HeadshotPercent.Value); // 2 headshots / 5 total hits = 40%
+        Equal(true, store.LoadArchivedSession(matchId) is not null);
+    } finally { if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true); }
+    return Task.CompletedTask;
+}));
+tests.Add(("SpikeSide Live Engine SIMD frame difference, ROI scaling, and memory stability meet performance budgets", () => {
+    var rois1080 = LightweightScreenRecognitionProvider.ComputeRois(new System.Drawing.Rectangle(0, 0, 1920, 1080));
+    var rois1440 = LightweightScreenRecognitionProvider.ComputeRois(new System.Drawing.Rectangle(0, 0, 2560, 1440));
+    Equal(true, rois1080.KillfeedRoi.Right <= 1920 && rois1080.KillfeedRoi.Top >= 0);
+    Equal(true, rois1440.KillfeedRoi.Width > rois1080.KillfeedRoi.Width && rois1440.KillfeedRoi.Height > rois1080.KillfeedRoi.Height);
+
+    var bufA = new byte[4096];
+    var bufB = new byte[4096];
+    Equal(0.0, LightweightScreenRecognitionProvider.ComputeFrameDifference(bufA, bufB));
+    Array.Fill(bufB, (byte)255);
+    Equal(1.0, LightweightScreenRecognitionProvider.ComputeFrameDifference(bufA, bufB));
+
+    // Long-running stress test: process 2,000 events and verify zero memory leak (< 30 MB delta budget) and sub-500ms latency.
+    var tempDir = Path.Combine(Path.GetTempPath(), "SpikeSide-PerfStressTest-" + Guid.NewGuid().ToString("N"));
+    try {
+        using var engine = new SpikeSideLiveEngine(new LiveSessionStore(tempDir), valorantRunningCheck: () => false, includeDefaultProviders: false);
+        const string matchId = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+        for (var i = 0; i < 2000; i++)
+        {
+            engine.ProcessEventImmediate(new LiveEngineEvent($"stress-{i}", matchId, DateTimeOffset.UtcNow, (i % 24) + 1,
+                LiveEventType.ScoreUpdated, LiveEventSource.Mock, 1.0, LiveDataStatus.Confirmed,
+                new LiveEventPayload { AllyScore = (i % 13), EnemyScore = ((i + 3) % 13) }));
+        }
+        var perf = engine.GetPerformanceSnapshot();
+        Equal(true, perf.EngineDeltaMb < 30.0);
+        Equal(true, perf.LastEventLatencyMs < 500.0);
+    } finally { if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true); }
+    return Task.CompletedTask;
+}));
 var failures = 0;
 foreach (var (name, test) in tests) try { await test(); Console.WriteLine("PASS " + name); } catch (Exception e) { failures++; Console.WriteLine("FAIL " + name + ": " + e.Message); }
 Console.WriteLine($"{tests.Count - failures}/{tests.Count} passed");
@@ -1693,7 +1989,7 @@ sealed class Transport : HttpMessageHandler
     public int GameStatus = 200;
     public bool PregameAvailable = true, CoregameAvailable;
     public string QueueEntryTime = "0001-01-01T00:00:00Z";
-    public string? PartyResponse, MatchResponse, OwnedAgentsResponse, HistoryResponse, NameResponse, RankResponse;
+    public string? PartyResponse, MatchResponse, OwnedAgentsResponse, HistoryResponse, NameResponse, RankResponse, MmrResponse;
     protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage req, CancellationToken ct)
     {
         Calls.Add((req.RequestUri!, req.Method, req.Headers.Authorization?.ToString() ?? "", req.Headers.TryGetValues("X-Riot-Entitlements-JWT", out var headers) ? headers.Single() : ""));
@@ -1705,6 +2001,7 @@ sealed class Transport : HttpMessageHandler
             "valorant-api.com" => """{"data":{"riotClientVersion":"release-test"}}""",
             _ when req.RequestUri.AbsolutePath == "/name-service/v2/players" => NameResponse ?? "[]",
             _ when req.RequestUri.AbsolutePath.Contains("/competitiveupdates") => RankResponse ?? """{"Matches":[]}""",
+            _ when req.RequestUri.AbsolutePath.StartsWith("/mmr/v1/players/", StringComparison.OrdinalIgnoreCase) => MmrResponse ?? RankResponse ?? "{}",
             _ when req.RequestUri.AbsolutePath.Contains("/match-history/v1/history/") => HistoryResponse ?? """{"History":[]}""",
             _ when req.RequestUri.AbsolutePath.Contains("/store/v1/entitlements/") => OwnedAgentsResponse ?? """{"Entitlements":[]}""",
             _ when req.RequestUri.AbsolutePath.Contains("/parties/v1/players/") => """{"CurrentPartyID":"44444444-4444-4444-4444-444444444444"}""",

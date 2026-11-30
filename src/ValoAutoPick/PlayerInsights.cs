@@ -2,26 +2,124 @@ using System.Text.Json;
 
 namespace ValoAutoPick;
 
-public sealed record LiveRecentRank(int Tier, int? Rating)
+public sealed record LiveRecentRank(int Tier, int? Rating, int? PeakTier = null)
 {
-    public string DisplayName => Tier switch
+    public static string TierDisplayName(int tier) => tier switch
     {
         >= 0 and <= 2 => "ランクなし",
-        >= 3 and <= 26 => $"{new[] { "アイアン", "ブロンズ", "シルバー", "ゴールド", "プラチナ", "ダイヤモンド", "アセンダント", "イモータル" }[(Tier - 3) / 3]} {(Tier - 3) % 3 + 1}",
+        >= 3 and <= 26 => $"{new[] { "アイアン", "ブロンズ", "シルバー", "ゴールド", "プラチナ", "ダイヤモンド", "アセンダント", "イモータル" }[(tier - 3) / 3]} {(tier - 3) % 3 + 1}",
         27 => "レディアント",
         _ => "ランク不明"
     };
 
-    public static LiveRecentRank? Parse(JsonElement root)
+    public string DisplayName => TierDisplayName(Tier);
+
+    public int? EffectivePeakTier => PeakTier is >= 3 and <= 27
+        ? Math.Max(PeakTier.Value, Tier is >= 3 and <= 27 ? Tier : 0)
+        : (Tier is >= 3 and <= 27 ? Tier : null);
+
+    public string? PeakDisplayName => EffectivePeakTier is int peak ? TierDisplayName(peak) : null;
+
+    public static LiveRecentRank? Parse(JsonElement root, JsonElement? mmrRoot = null)
     {
-        if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("Matches", out var matches) ||
-            matches.ValueKind != JsonValueKind.Array || matches.GetArrayLength() == 0) return null;
-        var latest = matches[0];
-        if (latest.ValueKind != JsonValueKind.Object || !latest.TryGetProperty("TierAfterUpdate", out var tierElement) ||
-            tierElement.ValueKind != JsonValueKind.Number || !tierElement.TryGetInt32(out var tier) || tier is < 0 or > 27) return null;
-        int? rating = latest.TryGetProperty("RankedRatingAfterUpdate", out var rr) && rr.ValueKind == JsonValueKind.Number &&
-            rr.TryGetInt32(out var value) && value >= 0 ? value : null;
-        return new(tier, rating);
+        var peakFromMmr = mmrRoot is { ValueKind: JsonValueKind.Object } m ? ParsePeakTier(m) : null;
+        var peakFromRoot = root.ValueKind == JsonValueKind.Object ? ParsePeakTier(root) : null;
+        int? MergePeak(int? currentTier)
+        {
+            var best = Math.Max(peakFromMmr ?? 0, Math.Max(peakFromRoot ?? 0, currentTier is >= 3 and <= 27 ? currentTier.Value : 0));
+            return best is >= 3 and <= 27 ? best : null;
+        }
+
+        if (root.ValueKind == JsonValueKind.Object && root.TryGetProperty("Matches", out var matches) &&
+            matches.ValueKind == JsonValueKind.Array && matches.GetArrayLength() > 0)
+        {
+            var latest = matches[0];
+            if (latest.ValueKind != JsonValueKind.Object || !latest.TryGetProperty("TierAfterUpdate", out var tierElement) ||
+                tierElement.ValueKind != JsonValueKind.Number || !tierElement.TryGetInt32(out var tier) || tier is < 0 or > 27) return null;
+            int? rating = latest.TryGetProperty("RankedRatingAfterUpdate", out var rr) && rr.ValueKind == JsonValueKind.Number &&
+                rr.TryGetInt32(out var value) && value >= 0 ? value : null;
+            return new(tier, rating, MergePeak(tier));
+        }
+
+        if (mmrRoot is { ValueKind: JsonValueKind.Object } mmrObj)
+        {
+            if (mmrObj.TryGetProperty("LatestCompetitiveUpdate", out var latestUpdate) &&
+                latestUpdate.ValueKind == JsonValueKind.Object &&
+                latestUpdate.TryGetProperty("TierAfterUpdate", out var latestTierEl) &&
+                latestTierEl.ValueKind == JsonValueKind.Number &&
+                latestTierEl.TryGetInt32(out var latestTier) && latestTier is >= 0 and <= 27)
+            {
+                int? latestRr = latestUpdate.TryGetProperty("RankedRatingAfterUpdate", out var rrEl) &&
+                    rrEl.ValueKind == JsonValueKind.Number && rrEl.TryGetInt32(out var v) && v >= 0 ? v : null;
+                return new(latestTier, latestRr, MergePeak(latestTier));
+            }
+            if (peakFromMmr is int seasonalPeak)
+                return new(0, null, seasonalPeak);
+        }
+
+        return null;
+    }
+
+    public static int? ParsePeakTier(JsonElement root)
+    {
+        if (root.ValueKind != JsonValueKind.Object) return null;
+        var maxTier = 0;
+        void Consider(int candidate)
+        {
+            if (candidate is >= 3 and <= 27 && candidate > maxTier) maxTier = candidate;
+        }
+        void ConsiderProperty(JsonElement obj, string name)
+        {
+            if (obj.ValueKind == JsonValueKind.Object && obj.TryGetProperty(name, out var prop) &&
+                prop.ValueKind == JsonValueKind.Number && prop.TryGetInt32(out var val))
+                Consider(val);
+        }
+
+        if (root.TryGetProperty("Matches", out var matches) && matches.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var item in matches.EnumerateArray())
+            {
+                ConsiderProperty(item, "TierAfterUpdate");
+                ConsiderProperty(item, "TierBeforeUpdate");
+            }
+        }
+
+        if (root.TryGetProperty("LatestCompetitiveUpdate", out var latest) && latest.ValueKind == JsonValueKind.Object)
+        {
+            ConsiderProperty(latest, "TierAfterUpdate");
+            ConsiderProperty(latest, "TierBeforeUpdate");
+        }
+
+        if ((root.TryGetProperty("QueueSkills", out var skills) || root.TryGetProperty("queueSkills", out skills)) &&
+            skills.ValueKind == JsonValueKind.Object &&
+            (skills.TryGetProperty("competitive", out var comp) || skills.TryGetProperty("Competitive", out comp)) &&
+            comp.ValueKind == JsonValueKind.Object &&
+            (comp.TryGetProperty("SeasonalInfoBySeasonID", out var seasons) || comp.TryGetProperty("seasonalInfoBySeasonID", out seasons)) &&
+            seasons.ValueKind == JsonValueKind.Object)
+        {
+            foreach (var seasonProp in seasons.EnumerateObject())
+            {
+                var season = seasonProp.Value;
+                if (season.ValueKind != JsonValueKind.Object) continue;
+                ConsiderProperty(season, "CompetitiveTier");
+                ConsiderProperty(season, "competitiveTier");
+                ConsiderProperty(season, "Rank");
+                ConsiderProperty(season, "rank");
+                if ((season.TryGetProperty("WinsByTier", out var winsByTier) || season.TryGetProperty("winsByTier", out winsByTier)) &&
+                    winsByTier.ValueKind == JsonValueKind.Object)
+                {
+                    foreach (var tierEntry in winsByTier.EnumerateObject())
+                    {
+                        if (int.TryParse(tierEntry.Name, out var tierKey) &&
+                            tierEntry.Value.ValueKind == JsonValueKind.Number &&
+                            tierEntry.Value.TryGetInt32(out var wins) && wins > 0)
+                            Consider(tierKey);
+                    }
+                }
+            }
+        }
+
+        return maxTier is >= 3 and <= 27 ? maxTier : null;
     }
 }
 

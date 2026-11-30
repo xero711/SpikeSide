@@ -2344,7 +2344,16 @@ public sealed class StorePreviewControl : UserControl
 
     private void EnterExpandedVideo(bool animate = true)
     {
-        if (IsDisposed || Disposing || expandedVideoOverlay.IsDisposed || videoExpanded || videoTransition is not null) return;
+        if (IsDisposed || Disposing || expandedVideoOverlay.IsDisposed) return;
+        if (videoTransition is { } running)
+        {
+            // A transition is already moving; a caller that needs the expanded layout right now jumps to it,
+            // the same way ExitExpandedVideo(animate: false) jumps to the collapsed one.
+            if (animate) return;
+            running.Cancel();
+            videoTransition = null;
+        }
+        if (videoExpanded) return;
         var host = FindForm() ?? (Control)this;
         if (host.IsDisposed) return;
 

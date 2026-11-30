@@ -1,5 +1,5 @@
 <Project Sdk="Microsoft.NET.Sdk">
-  <PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net9.0-windows</TargetFramework><ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable></PropertyGroup>
+  <PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net9.0-windows</TargetFramework><UseWindowsForms>true</UseWindowsForms><ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable></PropertyGroup>
   <ItemGroup>
     <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="8.0.0" />
   </ItemGroup>
@@ -26,6 +26,7 @@
     <Compile Include="../src/ValoAutoPick/PlayerInsights.cs" Link="PlayerInsights.cs" />
     <Compile Include="../src/ValoAutoPick/LiveMatchState.cs" Link="LiveMatchState.cs" />
     <Compile Include="../src/ValoAutoPick/LiveTrackerReader.cs" Link="LiveTrackerReader.cs" />
+    <Compile Include="../src/ValoAutoPick/SpikeSideLiveEngine.cs" Link="SpikeSideLiveEngine.cs" />
     <Compile Include="../src/ValoAutoPick/MatchHistorySaveQueue.cs" Link="MatchHistorySaveQueue.cs" />
   </ItemGroup>
 </Project>

@@ -35,6 +35,16 @@ internal sealed class LiveMatchState
             player["rank_tier"] = rank.Tier;
             if (rank.Rating is int rr) player["rank_rr"] = rr;
             else player.Remove("rank_rr");
+            if (rank.PeakDisplayName is { } peakName && rank.EffectivePeakTier is int peakTier)
+            {
+                player["peak_rank"] = peakName;
+                player["peak_rank_tier"] = peakTier;
+            }
+            else
+            {
+                player.Remove("peak_rank");
+                player.Remove("peak_rank_tier");
+            }
         }
     }
 
@@ -44,6 +54,9 @@ internal sealed class LiveMatchState
     {
         if (!values.TryGetValue("match_id", out var matchId) || !analytics.Info.MatchId.Equals(matchId, StringComparison.OrdinalIgnoreCase)) return false;
         var applied = false;
+        // Team Deathmatch and Deathmatch have no rounds (match-details reports at most one), so per-round figures like
+        // ACS and ADR would be the whole match's score and damage; leave them out there.
+        var hasRounds = analytics.TotalRoundResults > 1;
         foreach (var player in players.Values)
         {
             if (analytics.FindPlayer(Text(player, "player_id")) is not { } stats) continue;
@@ -51,8 +64,8 @@ internal sealed class LiveMatchState
             if (stats.Kills is int k) player["kills"] = k;
             if (stats.Deaths is int d) player["deaths"] = d;
             if (stats.Assists is int a) player["assists"] = a;
-            if (stats.AverageCombatScore is double acs) player["acs"] = Math.Round(acs);
-            if (stats.AverageDamagePerRound is double adr) player["adr"] = Math.Round(adr, 1);
+            if (hasRounds && stats.AverageCombatScore is double acs) player["acs"] = Math.Round(acs);
+            if (hasRounds && stats.AverageDamagePerRound is double adr) player["adr"] = Math.Round(adr, 1);
             if (stats.HeadshotPercent is double hs) player["hs_percent"] = Math.Round(hs, 1);
             if (stats.FirstKills is int fk) player["first_kills"] = fk;
             if (stats.FirstDeaths is int fd) player["first_deaths"] = fd;
@@ -87,7 +100,29 @@ internal sealed class LiveMatchState
         }
     }
 
-    private static readonly string[] FinalStatKeys = ["kills", "deaths", "assists", "acs", "adr", "hs_percent", "first_kills", "first_deaths", "damage"];
+    private static readonly string[] FinalStatKeys = ["kills", "deaths", "assists", "kda_estimated", "acs", "adr", "hs_percent", "first_kills", "first_deaths", "damage"];
+
+    // Round number, phase ("buy", "combat", "round_end", "match_end") and side ("attack", "defense") of the running
+    // match, as reported by the Live Engine. Empty values are removed.
+    public void SetRoundProgress(int? round, string phase, string side)
+    {
+        if (round is int r && r > 0) values["round_number"] = r.ToString(); else values.Remove("round_number");
+        if (phase.Length > 0) values["round_phase"] = phase; else values.Remove("round_phase");
+        if (side.Length > 0) values["team_side"] = side; else values.Remove("team_side");
+    }
+
+    // The local player's K/D/A during the match. Missing parts stay missing; estimated values are flagged.
+    public void SetLocalLiveKda(string self, int? kills, int? deaths, int? assists, bool estimated)
+    {
+        foreach (var player in players.Values)
+        {
+            if (!Text(player, "player_id").Equals(self, StringComparison.OrdinalIgnoreCase)) continue;
+            if (kills is int k) player["kills"] = k; else player.Remove("kills");
+            if (deaths is int d) player["deaths"] = d; else player.Remove("deaths");
+            if (assists is int a) player["assists"] = a; else player.Remove("assists");
+            if (estimated) player["kda_estimated"] = true; else player.Remove("kda_estimated");
+        }
+    }
 
     // When a refresh fails, the last confirmed roster stays on screen (labelled with its time) so one dropped
     // request does not blank the list or close the player the user is reading. This decides when it must go.
