@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased — SpikeSide Live Engine
+## v1.1.4 (2026-11-30) — SpikeSide Live Engine
 
 ### Added
 - **SpikeSide Live Engine** (`src/ValoAutoPick/SpikeSideLiveEngine.cs`):
@@ -26,6 +26,12 @@
   - ログインに使ったブラウザーを設定（`LoginBrowserId`）に記録し、既定ブラウザーを変えてもバックグラウンドのログイン復元が同じプロファイルを使うようにした。記録がない旧バージョンのログインは、最後に使われたログイン用プロファイルから復元する。
   - ブラウザーが開く前にログインが失敗した場合（ブラウザーなし、ポート80使用中など）は、ステータス行だけでなくダイアログで理由を表示する。ポート80を使用中のアプリ名も表示する。
   - 失敗理由と Windows が報告するブラウザー情報（トークン・URL・パスは含まない）を `%LOCALAPPDATA%\ValoAutoPick\login-diagnostics.log` に記録する。
+
+## v1.1.3 (2026-11-30)
+
+### Fixed
+- 既定ブラウザーが削除済み・未対応・ポリシーで利用できない場合に、インストール済みの Microsoft Edge・Chrome・Firefox を探してログインできるように修正。
+- サイトに、別の PC では改めてログインが必要なことを追記。
 
 ## v1.1.2 (2026-11-26)
 
