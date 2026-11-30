@@ -79,6 +79,15 @@ public sealed class Settings
         };
         return this;
     }
+
+    // The live tab saves these itself. A page that rebuilds the settings from its own
+    // controls must carry them over instead of resetting them to their defaults.
+    public Settings KeepLiveEngine(Settings stored)
+    {
+        LiveEngineMode = stored.LiveEngineMode;
+        LiveEngineEnabled = stored.LiveEngineEnabled;
+        return this;
+    }
 }
 public static class Storage
 {

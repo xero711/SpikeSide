@@ -631,6 +631,8 @@ public sealed class MainWindow : DarkForm
             var settings = ReadSettings();
             // Do not erase a saved agent that this catalogue does not know yet.
             if (mainAgent == null && pendingAgentId.Length > 0) settings.AgentId = pendingAgentId;
+            // The live tab's engine mode and switch are not on this page; keep the stored ones.
+            settings.KeepLiveEngine(Storage.Load());
             Storage.Save(settings);
             return true;
         }

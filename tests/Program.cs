@@ -1262,6 +1262,17 @@ tests.Add(("legacy settings ignore malformed priority values", () =>
     Equal(true, Storage.Parse("{\"SystemBrowserLogin\":true}").SystemBrowserLogin);
     return Task.CompletedTask;
 }));
+tests.Add(("saving the pick page keeps the live engine settings", () =>
+{
+    var stored = Storage.Parse("{\"LiveEngineMode\":\"precision\",\"LiveEngineEnabled\":false}");
+    var rebuilt = new Settings { AgentId = Guid.NewGuid().ToString() }.Normalize().KeepLiveEngine(stored);
+    Equal("precision", rebuilt.LiveEngineMode);
+    Equal(false, rebuilt.LiveEngineEnabled);
+    var restored = Storage.Parse(System.Text.Json.JsonSerializer.Serialize(rebuilt.Normalize()));
+    Equal("precision", restored.LiveEngineMode);
+    Equal(false, restored.LiveEngineEnabled);
+    return Task.CompletedTask;
+}));
 tests.Add(("settings keep the login browser only when it is a supported browser", () =>
 {
     Equal("chrome", Storage.Parse("{\"LoginBrowserId\":\" Chrome \"}").LoginBrowserId);
