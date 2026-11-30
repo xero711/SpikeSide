@@ -45,14 +45,36 @@ internal static class IsolatedBrowser
         if (!OperatingSystem.IsWindows()) throw new BrowserIsolationException("既定ブラウザーを確認できません");
         using var choice = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\https\UserChoice");
         var progId = choice?.GetValue("ProgId") as string;
-        if (string.IsNullOrWhiteSpace(progId) || progId.Contains('\\'))
-            throw new BrowserIsolationException("既定ブラウザーを確認できません");
-        using var commandKey = Registry.ClassesRoot.OpenSubKey(progId + @"\shell\open\command");
-        var command = commandKey?.GetValue(null) as string;
-        var executable = ExtractExecutable(command);
-        if (executable == null || !Path.IsPathFullyQualified(executable) || !File.Exists(executable))
-            throw new BrowserIsolationException("既定ブラウザーを確認できません");
-        return (executable, KindOf(executable));
+        string? defaultExecutable = null;
+        if (!string.IsNullOrWhiteSpace(progId) && !progId.Contains('\\'))
+        {
+            using var commandKey = Registry.ClassesRoot.OpenSubKey(progId + @"\shell\open\command");
+            defaultExecutable = ExtractExecutable(commandKey?.GetValue(null) as string);
+        }
+        var candidates = new List<string?> { defaultExecutable };
+        foreach (var root in new[] { Registry.CurrentUser, Registry.LocalMachine })
+            foreach (var browser in new[] { "msedge.exe", "chrome.exe", "firefox.exe" })
+            {
+                using var key = root.OpenSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\" + browser);
+                candidates.Add(Environment.ExpandEnvironmentVariables(key?.GetValue(null) as string ?? ""));
+            }
+        foreach (var folder in new[] { Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData) })
+            if (!string.IsNullOrEmpty(folder))
+                candidates.Add(Path.Combine(folder, "Microsoft", "Edge", "Application", "msedge.exe"));
+        return SelectBrowser(candidates, File.Exists, HasUserDataDirectoryPolicy);
+    }
+
+    internal static (string Executable, BrowserKind Kind) SelectBrowser(IEnumerable<string?> candidates, Func<string, bool> exists, Func<BrowserKind, string, bool> blocked)
+    {
+        foreach (var path in candidates)
+        {
+            if (string.IsNullOrWhiteSpace(path) || !Path.IsPathFullyQualified(path) || !exists(path)) continue;
+            BrowserKind kind;
+            try { kind = KindOf(path); }
+            catch (BrowserIsolationException) { continue; }
+            if (!blocked(kind, path)) return (path, kind);
+        }
+        throw new BrowserIsolationException("ログインに使えるブラウザーが見つかりません。Microsoft Edge、Chrome、Firefoxをインストールしてください。");
     }
 
     internal static string? ExtractExecutable(string? command)

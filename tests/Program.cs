@@ -68,6 +68,18 @@ var tests = new List<(string, Func<Task>)>();
 var now = DateTimeOffset.UtcNow;
 Settings Config() => new() { AgentId = "agent-a" };
 void Equal<T>(T expected, T actual) { if (!EqualityComparer<T>.Default.Equals(expected, actual)) throw new Exception($"Expected {expected}, got {actual}"); }
+tests.Add(("browser selection falls back when the default is missing, unsupported or blocked", () => {
+    var missing = @"C:\Missing\brave.exe";
+    var unsupported = @"C:\Browser\other.exe";
+    var blocked = @"C:\Browser\chrome.exe";
+    var edge = @"C:\Browser\msedge.exe";
+    var selected = IsolatedBrowser.SelectBrowser([missing, unsupported, blocked, edge], p => p != missing, (kind, _) => kind == IsolatedBrowser.BrowserKind.Chromium);
+    Equal(edge, selected.Executable); Equal(IsolatedBrowser.BrowserKind.Edge, selected.Kind);
+    Equal(blocked, IsolatedBrowser.SelectBrowser([blocked, edge], _ => true, (_, _) => false).Executable);
+    try { IsolatedBrowser.SelectBrowser([missing, unsupported], p => p != missing, (_, _) => false); throw new Exception("Accepted no usable browser"); }
+    catch (BrowserIsolationException) { }
+    return Task.CompletedTask;
+}));
 tests.Add(("live tracker merges event updates and clears old match players", () => {
     var state = new LiveMatchState();
     state.Apply("""{"info":{"match_info":{"map":"Ascent","match_id":"one","roster_0":"{\"name\":\"Jett\",\"player_id\":\"p1\",\"teammate\":true}"}}}""");
