@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Sockets;
+using System.Runtime.InteropServices;
 using System.Text;
 
 namespace ValoAutoPick;
@@ -143,4 +144,56 @@ internal sealed class SystemBrowserAuth(string state, int port = 80, bool silent
         await stream.WriteAsync(Encoding.ASCII.GetBytes(response), ct);
         if (body.Length > 0) await stream.WriteAsync(body, ct);
     }
+}
+
+// Riot only accepts http://localhost/redirect, so the login needs port 80. When another
+// program already listens there, name it so the user knows what to close.
+internal static class LoopbackPortOwner
+{
+    private const int AfInet = 2, AfInet6 = 23, TcpTableOwnerPidListener = 3;
+
+    internal static string? Describe(int port)
+    {
+        try
+        {
+            if (FindListeningProcessId(port) is not { } processId) return null;
+            if (processId == 4) return "Windows の HTTP サービス（IIS など）";
+            using var process = System.Diagnostics.Process.GetProcessById(processId);
+            return $"{process.ProcessName}.exe";
+        }
+        catch (Exception e) when (e is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception or
+            DllNotFoundException or EntryPointNotFoundException or NotSupportedException)
+        { return null; }
+    }
+
+    internal static int? FindListeningProcessId(int port)
+    {
+        foreach (var family in new[] { AfInet, AfInet6 })
+        {
+            // MIB_TCPROW_OWNER_PID / MIB_TCP6ROW_OWNER_PID: row size, then the offsets of
+            // dwLocalPort (network byte order) and dwOwningPid within a row.
+            var (rowSize, portOffset, pidOffset) = family == AfInet ? (24, 8, 20) : (56, 20, 52);
+            var size = 0;
+            _ = GetExtendedTcpTable(IntPtr.Zero, ref size, false, family, TcpTableOwnerPidListener, 0);
+            if (size <= 0) continue;
+            size += 4096; // Room for listeners created between the two calls.
+            var table = Marshal.AllocHGlobal(size);
+            try
+            {
+                if (GetExtendedTcpTable(table, ref size, false, family, TcpTableOwnerPidListener, 0) != 0) continue;
+                var count = Marshal.ReadInt32(table);
+                for (var index = 0; index < count; index++)
+                {
+                    var row = table + 4 + index * rowSize;
+                    var networkPort = Marshal.ReadInt32(row, portOffset);
+                    if ((((networkPort & 0xFF) << 8) | ((networkPort >> 8) & 0xFF)) == port) return Marshal.ReadInt32(row, pidOffset);
+                }
+            }
+            finally { Marshal.FreeHGlobal(table); }
+        }
+        return null;
+    }
+
+    [DllImport("iphlpapi.dll")]
+    private static extern uint GetExtendedTcpTable(IntPtr table, ref int size, bool sorted, int family, int tableClass, uint reserved);
 }

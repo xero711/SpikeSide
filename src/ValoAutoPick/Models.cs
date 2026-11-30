@@ -51,11 +51,14 @@ public static class RegionDisplay
 }
 public sealed class Settings
 {
+    private static readonly string[] LoginBrowserIds = ["msedge", "chrome", "brave", "vivaldi", "chromium", "firefox"];
     public string AgentId { get; set; } = "";
     public Dictionary<string, string> MapAgents { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     public bool StartOnLaunch { get; set; } = false;
     public string Region { get; set; } = "auto";
     public bool SystemBrowserLogin { get; set; }
+    // Browser whose dedicated login profile holds the Riot session (msedge, chrome, brave, ...).
+    public string LoginBrowserId { get; set; } = "";
     public string Theme { get; set; } = "dark";
     public string LiveEngineMode { get; set; } = "balanced";
     public bool LiveEngineEnabled { get; set; } = true;
@@ -66,6 +69,8 @@ public sealed class Settings
         if (Edition.IsTrial) MapAgents.Clear();
         if (!new[] { "auto", "ap", "na", "eu", "kr", "br", "latam", "pbe" }.Contains(Region)) Region = "auto";
         Theme = string.Equals(Theme, "light", StringComparison.OrdinalIgnoreCase) ? "light" : "dark";
+        LoginBrowserId = (LoginBrowserId ?? "").Trim().ToLowerInvariant();
+        if (!LoginBrowserIds.Contains(LoginBrowserId)) LoginBrowserId = "";
         LiveEngineMode = (LiveEngineMode ?? "").Trim().ToLowerInvariant() switch
         {
             "ultralight" or "ultra_light" or "ultra-light" => "ultralight",

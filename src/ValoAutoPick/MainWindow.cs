@@ -81,6 +81,8 @@ public sealed class MainWindow : DarkForm
     private RelayOptions? relayOptions;
     private string engineSubject = "", lastStatus = "", lastQueueStatus = "";
     private bool closing, allowClose, busy, stopping, pickMonitoring, autoQueueActive, systemBrowserLogin, inputEnabled = true;
+    // Browser whose dedicated profile holds the Riot session ("" until a login succeeds).
+    private string loginBrowserId = "";
     private bool resourcesDisposed;
     private string themeName = "dark";
     private Panel? statusLed;
@@ -131,6 +133,7 @@ public sealed class MainWindow : DarkForm
         mapAgents = new(config.MapAgents, StringComparer.OrdinalIgnoreCase);
         if (Edition.IsTrial) mapAgents.Clear();
         systemBrowserLogin = config.SystemBrowserLogin;
+        loginBrowserId = config.LoginBrowserId;
         themeName = config.Theme;
         if (previewAgentId != null) mainAgent = agents.FirstOrDefault(a => a.Id.Equals(previewAgentId, StringComparison.OrdinalIgnoreCase));
         autoStart.Checked = config.StartOnLaunch;
@@ -601,6 +604,7 @@ public sealed class MainWindow : DarkForm
         StartOnLaunch = autoStart.Checked,
         Region = RegionValues[Math.Clamp(region.SelectedIndex, 0, RegionValues.Length - 1)],
         SystemBrowserLogin = systemBrowserLogin,
+        LoginBrowserId = loginBrowserId,
         Theme = themeName
     }.Normalize();
 
@@ -873,27 +877,45 @@ public sealed class MainWindow : DarkForm
         using var attempt = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
         loginAttempt = attempt;
         busy = true; SetInputEnabled(false); UpdateConnectionUi();
+        // A failure before the browser window appears must be shown clearly: otherwise the
+        // only visible effect of the click is a brief change in a small status line.
+        var browserOpened = false;
+        string? startProblem = null;
         try
         {
             refreshStop?.Cancel();
             if (accountRefresh != null) { try { await accountRefresh; } catch (OperationCanceledException) { } }
             api.Logout(); ownedAgents = null; ownedSubject = ""; engine = null; engineSubject = "";
-            Report("ブラウザーでRiotにログインしてください");
+            Report("ログイン用のブラウザーを開いています…");
+            // A login the user starts follows the current default browser (or the fallback);
+            // only background refreshes stay with the browser that holds the saved session.
             await using var browser = new PersistentBrowser();
-            var result = await new SystemBrowserAuth(AuthFlow.NewState()).Run((url, _) => browser.Open(url, false, attempt.Token), attempt.Token);
+            var result = await new SystemBrowserAuth(AuthFlow.NewState()).Run(async (url, _) =>
+            {
+                await browser.Open(url, false, attempt.Token);
+                browserOpened = true;
+                Report(LoginBrowserPrompt(browser.Browser));
+            }, attempt.Token);
             if (result == null) { Report("ログインできませんでした · 再度お試しください"); return; }
             await api.Login(result, ReadSettings().Region, attempt.Token);
             systemBrowserLogin = true;
+            loginBrowserId = browser.Browser?.Id ?? "";
             SaveSettings();
             await LoadOwnedAgents(attempt.Token);
             if (ownedAgents != null) Report("アカウントを接続しました");
         }
         catch (OperationCanceledException)
         { if (!closing) Report(attempt.IsCancellationRequested ? "ログインを中止しました" : "ログインがタイムアウトしました"); }
-        catch (SocketException) { Report("ブラウザーログイン用のポート80を使用できません"); }
+        catch (Exception e) when (!browserOpened)
+        {
+            startProblem = LoginStartError(e);
+            Report(startProblem);
+            LogLoginProblem("SignIn", DescribeLoginFailure(e));
+        }
         catch (Exception e) { Report(LoginError(e)); }
         finally { loginAttempt = null; busy = false; if (!closing && !IsDisposed) { SetInputEnabled(true); UpdateConnectionUi(); } }
         if (closing || IsDisposed) return;
+        if (startProblem != null) { ShowLoginProblem(startProblem); return; }
         if (api.HasAccountSession) await NotifyEmbeddedPagesAsync();
         if (api.HasAccountSession && autoStart.Checked) { pickMonitoring = true; StartMonitor(); }
     }
@@ -960,11 +982,14 @@ public sealed class MainWindow : DarkForm
                 await LoadOwnedAgents(ct);
                 return true;
             }
-            await using var browser = new PersistentBrowser();
+            // Stay with the browser whose profile holds the session, even if the default changed.
+            await using var browser = new PersistentBrowser(loginBrowserId.Length > 0 ? loginBrowserId : PersistentBrowser.LastUsedProfileBrowser());
             var result = await new SystemBrowserAuth(AuthFlow.NewState(), silent: true)
                 .Run((url, _) => browser.Open(url, true, ct), ct);
-            if (result == null) return false;
+            if (result == null) { LogRefreshProblem("no-saved-session " + (browser.Browser?.Id ?? "-")); return false; }
             await api.Login(result, settings.Region, ct, api.HasAccountSession ? api.Subject : null);
+            lastRefreshProblem = "";
+            if (browser.Browser is { } used && used.Id != loginBrowserId) { loginBrowserId = used.Id; SaveSettings(); }
             if (ownedSubject != api.Subject) { ownedAgents = null; ownedSubject = ""; }
             await LoadOwnedAgents(ct);
             UpdateConnectionUi();
@@ -973,7 +998,7 @@ public sealed class MainWindow : DarkForm
         catch (OperationCanceledException) when (!lifetime.IsCancellationRequested) { return false; }
         catch (Exception e) when (e is SocketException or BrowserIsolationException or IOException or UnauthorizedAccessException or
             System.ComponentModel.Win32Exception or HttpRequestException or ApiException or ClientUnavailableException or InvalidOperationException or JsonException or InvalidDataException or AggregateException)
-        { return false; }
+        { LogRefreshProblem(DescribeLoginFailure(e)); return false; }
     }
 
     private async Task SignOut(bool clearBrowserSession = true)
@@ -994,7 +1019,7 @@ public sealed class MainWindow : DarkForm
             if (liveMatch != null) await liveMatch.NotifyAccountChangedAsync();
             if (clearBrowserSession)
             {
-                systemBrowserLogin = false; SaveSettings();
+                systemBrowserLogin = false; loginBrowserId = ""; SaveSettings();
                 PersistentBrowser.Clear();
                 if (loginWindow != null) await loginWindow.ClearSession();
             }
@@ -1526,6 +1551,60 @@ public sealed class MainWindow : DarkForm
         ClientUnavailableException c => c.Message,
         _ => "接続できませんでした · ネットワークをご確認ください"
     };
+
+    // Reasons a login can fail before its browser window opens, worded so the user knows what to do.
+    private static string LoginStartError(Exception e) => e switch
+    {
+        BrowserIsolationException b => b.Message,
+        // Riot only returns the login to http://localhost/redirect, so port 80 cannot be changed.
+        SocketException { SocketErrorCode: SocketError.AddressAlreadyInUse or SocketError.AccessDenied } => LoopbackPortOwner.Describe(80) is { } owner
+            ? $"ログインに必要なポート80を「{owner}」が使用しています。そのアプリを終了してから、もう一度ログインしてください"
+            : "ログインに必要なポート80を使用できません。ポート80を使うアプリ（Webサーバーなど）を終了してから、もう一度ログインしてください",
+        SocketException socket => $"ログイン結果を受け取るための localhost の接続を準備できませんでした（{socket.SocketErrorCode}）。もう一度お試しください",
+        System.ComponentModel.Win32Exception => "ログイン用のブラウザーを起動できませんでした。もう一度お試しください",
+        IOException or UnauthorizedAccessException => "ログイン用のブラウザーのデータを作成できませんでした。もう一度お試しください",
+        _ => LoginError(e)
+    };
+
+    private static string LoginBrowserPrompt(BrowserChoice? browser) =>
+        browser == null ? "ブラウザーでRiotにログインしてください"
+        : browser.ReplacedDefault ? $"{browser.DisplayName}でRiotにログインしてください（既定ブラウザーは非対応のため）"
+        : $"{browser.DisplayName}でRiotにログインしてください";
+
+    private void ShowLoginProblem(string message)
+    {
+        if (closing || IsDisposed) return;
+        MessageBox.Show(this, message, $"{Edition.DisplayName} · ログインできません", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+    }
+
+    private static string DescribeLoginFailure(Exception e) => e switch
+    {
+        SocketException socket => $"{nameof(SocketException)} {socket.SocketErrorCode}",
+        BrowserIsolationException browser => $"{nameof(BrowserIsolationException)} {browser.Message}",
+        _ => e.GetType().Name
+    };
+
+    // Background refreshes repeat every minute; record each kind of failure once.
+    private string lastRefreshProblem = "";
+    private void LogRefreshProblem(string problem)
+    {
+        if (problem == lastRefreshProblem) return;
+        lastRefreshProblem = problem;
+        LogLoginProblem("Refresh", problem);
+    }
+
+    // Why a login could not start or be restored, plus which browsers Windows reports, so a
+    // problem on someone else's PC can be diagnosed. No tokens, URLs, paths or account names.
+    private static void LogLoginProblem(string stage, string problem)
+    {
+        try
+        {
+            Directory.CreateDirectory(Storage.Folder);
+            File.AppendAllText(Path.Combine(Storage.Folder, "login-diagnostics.log"),
+                $"{DateTimeOffset.Now:O}\t{stage}\t{problem}\t{IsolatedBrowser.DescribeForDiagnostics()}{Environment.NewLine}");
+        }
+        catch { /* Diagnostics must never interrupt a login. */ }
+    }
     private void Restore()
     {
         WindowState = restoreState;

@@ -1,22 +1,37 @@
 using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Text;
 using Microsoft.Win32;
 
 namespace ValoAutoPick;
 
 public sealed class BrowserIsolationException(string message) : Exception(message);
 
+/// <summary>The browser chosen for the Riot login and how it was chosen.</summary>
+/// <param name="IsSystemDefault">The Windows default browser (or the browser holding the saved session) is used.</param>
+/// <param name="ReplacedDefault">A default browser exists but cannot keep the login separate, so another browser is used.</param>
+internal sealed record BrowserChoice(string Executable, IsolatedBrowser.BrowserKind Kind, bool IsSystemDefault, bool ReplacedDefault)
+{
+    internal string Id => IsolatedBrowser.BrowserId(Executable);
+    internal string DisplayName => IsolatedBrowser.DisplayName(Id);
+}
+
 internal static class IsolatedBrowser
 {
     internal enum BrowserKind { Chromium, Edge, Firefox }
+
+    // Browsers whose login profile can be isolated, in fallback order. Microsoft Edge
+    // comes first because Windows 10 and 11 include it even when another browser is
+    // the default, so a PC without the developer's browser can still sign in.
+    internal static readonly string[] SupportedBrowserIds = ["msedge", "chrome", "brave", "vivaldi", "chromium", "firefox"];
+    private const string HttpsAssociation = @"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\https\";
 
     internal static Task Open(Uri url)
     {
         if (url.Scheme != Uri.UriSchemeHttps || !url.IsDefaultPort ||
             !url.Host.Equals("auth.riotgames.com", StringComparison.OrdinalIgnoreCase))
             throw new BrowserIsolationException("ログイン先を確認できませんでした");
-        var (executable, kind) = DefaultBrowser();
-        if (HasUserDataDirectoryPolicy(kind, executable))
-            throw new BrowserIsolationException("既定ブラウザーの設定によりログイン情報を分離できません");
+        var executable = ResolveLoginBrowser().Executable;
 
         var root = Path.GetFullPath(Path.Combine(Path.GetTempPath(), "ValoAutoPick-PrivateLogin"));
         if (HasReparseAncestor(root)) throw new BrowserIsolationException("一時ブラウザープロファイルを作成できません");
@@ -40,19 +55,164 @@ internal static class IsolatedBrowser
         return Task.CompletedTask;
     }
 
-    internal static (string Executable, BrowserKind Kind) DefaultBrowser()
+    /// <summary>
+    /// Picks the browser for the Riot login: the browser that already holds the saved
+    /// session (when known), then the Windows default, then any installed supported
+    /// browser. Throws only when no supported browser is installed at all.
+    /// </summary>
+    internal static BrowserChoice ResolveLoginBrowser(string? preferredId = null)
     {
-        if (!OperatingSystem.IsWindows()) throw new BrowserIsolationException("既定ブラウザーを確認できません");
-        using var choice = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\https\UserChoice");
-        var progId = choice?.GetValue("ProgId") as string;
-        if (string.IsNullOrWhiteSpace(progId) || progId.Contains('\\'))
-            throw new BrowserIsolationException("既定ブラウザーを確認できません");
-        using var commandKey = Registry.ClassesRoot.OpenSubKey(progId + @"\shell\open\command");
-        var command = commandKey?.GetValue(null) as string;
-        var executable = ExtractExecutable(command);
-        if (executable == null || !Path.IsPathFullyQualified(executable) || !File.Exists(executable))
-            throw new BrowserIsolationException("既定ブラウザーを確認できません");
-        return (executable, KindOf(executable));
+        if (!OperatingSystem.IsWindows()) throw new BrowserIsolationException("ログイン用のブラウザーを確認できません");
+        return SelectLoginBrowser(DefaultBrowserCandidates(), InstalledBrowserCandidates(), preferredId, File.Exists, IsBlockedByPolicy);
+    }
+
+    internal static BrowserChoice SelectLoginBrowser(IEnumerable<string?> defaults, IEnumerable<string?> installed, string? preferredId,
+        Func<string, bool> exists, Func<BrowserKind, string, bool> blocked)
+    {
+        var defaultPaths = ExistingPaths(defaults, exists);
+        var installedPaths = ExistingPaths(installed, exists);
+        if (!string.IsNullOrWhiteSpace(preferredId))
+        {
+            var wanted = preferredId.Trim().ToLowerInvariant();
+            foreach (var path in defaultPaths.Concat(installedPaths))
+                if (BrowserId(path) == wanted && TryKindOf(path) is { } preferredKind && !blocked(preferredKind, path))
+                    return new(path, preferredKind, true, false);
+        }
+        // A missing default (for example a stale association to an uninstalled browser)
+        // is skipped quietly; one that exists but cannot be isolated is replaced.
+        var replacedDefault = false;
+        foreach (var path in defaultPaths)
+        {
+            if (TryKindOf(path) is { } defaultKind && !blocked(defaultKind, path)) return new(path, defaultKind, true, false);
+            replacedDefault = true;
+        }
+        foreach (var path in installedPaths)
+            if (TryKindOf(path) is { } installedKind && !blocked(installedKind, path)) return new(path, installedKind, false, replacedDefault);
+        throw new BrowserIsolationException("ログインに使えるブラウザーが見つかりません。Microsoft Edge、Google Chrome、Firefox のいずれかをインストールしてから、もう一度ログインしてください");
+    }
+
+    private static List<string> ExistingPaths(IEnumerable<string?> candidates, Func<string, bool> exists)
+    {
+        var paths = new List<string>();
+        foreach (var candidate in candidates)
+        {
+            if (string.IsNullOrWhiteSpace(candidate) || !Path.IsPathFullyQualified(candidate)) continue;
+            string path;
+            try { path = Path.GetFullPath(candidate); }
+            catch (Exception e) when (e is ArgumentException or NotSupportedException or IOException) { continue; }
+            if (!paths.Contains(path, StringComparer.OrdinalIgnoreCase) && exists(path)) paths.Add(path);
+        }
+        return paths;
+    }
+
+    /// <summary>Executables Windows may treat as the default for https links, most reliable first.</summary>
+    internal static List<string?> DefaultBrowserCandidates()
+    {
+        // Windows' own lookup applies the newer UserChoiceLatest store (Windows 11) and
+        // ignores a stale or invalid UserChoice exactly like a clicked link does. The raw
+        // keys are only a fallback: UserChoice can still name a browser that was removed.
+        return [AssociatedExecutable("https"), ProgIdExecutable(UserChoiceProgId(@"UserChoiceLatest\ProgId")), ProgIdExecutable(UserChoiceProgId("UserChoice"))];
+    }
+
+    internal static List<string?> InstalledBrowserCandidates()
+    {
+        var candidates = new List<string?>();
+        foreach (var id in SupportedBrowserIds)
+        {
+            candidates.AddRange(AppPaths(id + ".exe"));
+            candidates.AddRange(KnownLocations(id));
+        }
+        return candidates;
+    }
+
+    // AssocQueryString resolves a protocol handler the same way the shell does when a
+    // link is opened, so it follows the user's current choice on every Windows version.
+    internal static string? AssociatedExecutable(string protocol)
+    {
+        try
+        {
+            var length = 1024u;
+            var buffer = new StringBuilder((int)length);
+            return AssocQueryString(AssocfIsProtocol | AssocfNoTruncate, AssocstrExecutable, protocol, "open", buffer, ref length) == 0
+                ? CleanPath(buffer.ToString()) : null;
+        }
+        catch (Exception e) when (e is DllNotFoundException or EntryPointNotFoundException) { return null; }
+    }
+
+    private static string? UserChoiceProgId(string subKey)
+    {
+        try
+        {
+            using var key = Registry.CurrentUser.OpenSubKey(HttpsAssociation + subKey);
+            return key?.GetValue("ProgId") as string;
+        }
+        catch (Exception e) when (e is System.Security.SecurityException or UnauthorizedAccessException or IOException) { return null; }
+    }
+
+    private static string? ProgIdExecutable(string? progId)
+    {
+        if (string.IsNullOrWhiteSpace(progId) || progId.Contains('\\')) return null;
+        try
+        {
+            using var command = Registry.ClassesRoot.OpenSubKey(progId + @"\shell\open\command");
+            return ExtractExecutable(command?.GetValue(null) as string);
+        }
+        catch (Exception e) when (e is System.Security.SecurityException or UnauthorizedAccessException or IOException) { return null; }
+    }
+
+    private static List<string?> AppPaths(string executableName)
+    {
+        var paths = new List<string?>();
+        foreach (var hive in new[] { RegistryHive.CurrentUser, RegistryHive.LocalMachine })
+        {
+            foreach (var view in new[] { RegistryView.Registry64, RegistryView.Registry32 })
+            {
+                try
+                {
+                    using var root = RegistryKey.OpenBaseKey(hive, view);
+                    using var key = root.OpenSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\" + executableName);
+                    paths.Add(CleanPath(key?.GetValue(null) as string));
+                }
+                catch (Exception e) when (e is System.Security.SecurityException or UnauthorizedAccessException or IOException) { }
+            }
+        }
+        return paths;
+    }
+
+    private static IEnumerable<string> KnownLocations(string id)
+    {
+        var relative = id switch
+        {
+            "msedge" => @"Microsoft\Edge\Application\msedge.exe",
+            "chrome" => @"Google\Chrome\Application\chrome.exe",
+            "brave" => @"BraveSoftware\Brave-Browser\Application\brave.exe",
+            "vivaldi" => @"Vivaldi\Application\vivaldi.exe",
+            "firefox" => @"Mozilla Firefox\firefox.exe",
+            _ => null
+        };
+        if (relative == null) yield break;
+        foreach (var folder in new[] { Environment.SpecialFolder.ProgramFilesX86, Environment.SpecialFolder.ProgramFiles, Environment.SpecialFolder.LocalApplicationData })
+        {
+            var root = Environment.GetFolderPath(folder);
+            if (!string.IsNullOrEmpty(root)) yield return Path.Combine(root, relative);
+        }
+    }
+
+    private static bool IsBlockedByPolicy(BrowserKind kind, string executable)
+    {
+        try { return HasUserDataDirectoryPolicy(kind, executable); }
+        catch (Exception e) when (e is System.Security.SecurityException or UnauthorizedAccessException or IOException) { return true; }
+    }
+
+    /// <summary>Browser names and association sources only: no paths, URLs or account data.</summary>
+    internal static string DescribeForDiagnostics()
+    {
+        static string Name(string? path) => string.IsNullOrWhiteSpace(path) ? "-" : Path.GetFileName(path) + (File.Exists(path) ? "" : "(missing)");
+        var latest = UserChoiceProgId(@"UserChoiceLatest\ProgId");
+        var legacy = UserChoiceProgId("UserChoice");
+        var installed = ExistingPaths(InstalledBrowserCandidates(), File.Exists).Select(BrowserId).Distinct();
+        return $"assoc={Name(AssociatedExecutable("https"))}; userChoiceLatest={latest ?? "-"}>{Name(ProgIdExecutable(latest))}; " +
+            $"userChoice={legacy ?? "-"}>{Name(ProgIdExecutable(legacy))}; installed={string.Join(",", installed)}";
     }
 
     internal static string? ExtractExecutable(string? command)
@@ -68,19 +228,57 @@ internal static class IsolatedBrowser
         }
         else
         {
-            var end = command.IndexOfAny([' ', '\t']);
-            path = end < 0 ? command : command[..end];
+            // Unquoted commands can still contain spaces: C:\Program Files\App\app.exe %1
+            path = "";
+            for (var index = command.IndexOf(".exe", StringComparison.OrdinalIgnoreCase); index >= 0;
+                 index = command.IndexOf(".exe", index + 4, StringComparison.OrdinalIgnoreCase))
+            {
+                var end = index + 4;
+                if (end == command.Length || char.IsWhiteSpace(command[end])) { path = command[..end]; break; }
+            }
+            if (path.Length == 0)
+            {
+                var end = command.IndexOfAny([' ', '\t']);
+                path = end < 0 ? command : command[..end];
+            }
         }
         return Environment.ExpandEnvironmentVariables(path);
     }
 
-    internal static BrowserKind KindOf(string executable) => Path.GetFileName(executable).ToLowerInvariant() switch
+    internal static string? CleanPath(string? value)
+    {
+        var path = value?.Trim().Trim('"').Trim();
+        return string.IsNullOrEmpty(path) ? null : Environment.ExpandEnvironmentVariables(path);
+    }
+
+    internal static string BrowserId(string executable) => Path.GetFileNameWithoutExtension(executable).ToLowerInvariant();
+
+    internal static string DisplayName(string browserId) => browserId switch
+    {
+        "msedge" => "Microsoft Edge",
+        "chrome" => "Google Chrome",
+        "brave" => "Brave",
+        "vivaldi" => "Vivaldi",
+        "chromium" => "Chromium",
+        "firefox" => "Firefox",
+        _ => browserId
+    };
+
+    internal static BrowserKind? TryKindOf(string executable) => Path.GetFileName(executable).ToLowerInvariant() switch
     {
         "brave.exe" or "chrome.exe" or "chromium.exe" or "vivaldi.exe" => BrowserKind.Chromium,
         "msedge.exe" => BrowserKind.Edge,
         "firefox.exe" => BrowserKind.Firefox,
-        _ => throw new BrowserIsolationException("既定ブラウザーでログイン情報を分離できません")
+        _ => null
     };
+
+    internal static BrowserKind KindOf(string executable) =>
+        TryKindOf(executable) ?? throw new BrowserIsolationException("既定ブラウザーでログイン情報を分離できません");
+
+    private const int AssocfNoTruncate = 0x20, AssocfIsProtocol = 0x1000, AssocstrExecutable = 2;
+
+    [DllImport("shlwapi.dll", EntryPoint = "AssocQueryStringW", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern int AssocQueryString(int flags, int str, string assoc, string? extra, StringBuilder output, ref uint length);
 
     internal static ProcessStartInfo CreateStartInfo(string executable, string profile, Uri url)
     {

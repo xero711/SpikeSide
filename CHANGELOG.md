@@ -19,6 +19,14 @@
   - `tests/Program.cs` および `tests/UiMotion/Program.cs` にログ差分・ローテーション、重複排除、HS率/HSキル率分離、欠損値管理、異常終了リカバリ、2,000 イベントメモリ安定性、UI タブ動作の自動テストを追加。
   - `docs/LIVE_ENGINE.md`、`docs/PERFORMANCE.md`、`CHANGELOG.md` を追加。
 
+### Fixed
+- **既定ブラウザーを判定できない PC で、ログインボタンを押しても何も起こらない問題を修正**（`IsolatedBrowser.cs` / `PersistentBrowser.cs` / `MainWindow.cs`）:
+  - 既定ブラウザーを Windows の関連付け API（`AssocQueryString`）で取得し、Windows 11 の新しい既定アプリ記録 `UserChoiceLatest` にも対応。古い `UserChoice` が削除済みのブラウザーを指していても、現在の既定ブラウザーを使う。
+  - 既定ブラウザーが見つからない・非対応（Opera GX など）・ポリシーで制限されている場合は、インストール済みの Microsoft Edge → Chrome → Brave → Vivaldi → Firefox の順に自動で切り替える（v1.1.3 は Edge・Chrome・Firefox のみ）。
+  - ログインに使ったブラウザーを設定（`LoginBrowserId`）に記録し、既定ブラウザーを変えてもバックグラウンドのログイン復元が同じプロファイルを使うようにした。記録がない旧バージョンのログインは、最後に使われたログイン用プロファイルから復元する。
+  - ブラウザーが開く前にログインが失敗した場合（ブラウザーなし、ポート80使用中など）は、ステータス行だけでなくダイアログで理由を表示する。ポート80を使用中のアプリ名も表示する。
+  - 失敗理由と Windows が報告するブラウザー情報（トークン・URL・パスは含まない）を `%LOCALAPPDATA%\ValoAutoPick\login-diagnostics.log` に記録する。
+
 ## v1.1.2 (2026-11-26)
 
 ### Added

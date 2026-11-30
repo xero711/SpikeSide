@@ -39,6 +39,22 @@ if (args.Contains("--probe-live-match"))
     }
     return 0;
 }
+if (args.Contains("--probe-login-browser"))
+{
+    // Shows which browser this PC would use for the Riot login, without opening it.
+    var chosen = IsolatedBrowser.ResolveLoginBrowser();
+    Console.WriteLine($"Login browser: {chosen.DisplayName} ({chosen.Id}) default={chosen.IsSystemDefault} replacedDefault={chosen.ReplacedDefault}");
+    Console.WriteLine("Windows report: " + IsolatedBrowser.DescribeForDiagnostics());
+    var installed = IsolatedBrowser.InstalledBrowserCandidates();
+    var withoutDefault = IsolatedBrowser.SelectLoginBrowser([], installed, null, File.Exists, (_, _) => false);
+    Console.WriteLine($"Without a usable default browser: {withoutDefault.DisplayName}");
+    var withoutBrave = IsolatedBrowser.SelectLoginBrowser(
+        IsolatedBrowser.DefaultBrowserCandidates().Where(path => path == null || IsolatedBrowser.BrowserId(path) != "brave"),
+        installed.Where(path => path == null || IsolatedBrowser.BrowserId(path) != "brave"), null, File.Exists, (_, _) => false);
+    Console.WriteLine($"Without Brave: {withoutBrave.DisplayName}");
+    Console.WriteLine("Saved-session profile: " + (PersistentBrowser.LastUsedProfileBrowser() ?? "none"));
+    return 0;
+}
 if (args.Contains("--probe-browser-owned-agents"))
 {
     using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
@@ -1078,6 +1094,73 @@ tests.Add(("system browser callback validates state on OAuth errors", () =>
     catch (InvalidDataException) { }
     return Task.CompletedTask;
 }));
+tests.Add(("login browser falls back when the default browser is missing, unsupported or blocked", () =>
+{
+    var edge = @"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe";
+    var chrome = @"C:\Program Files\Google\Chrome\Application\chrome.exe";
+    var brave = @"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe";
+    var opera = @"C:\Users\Test\AppData\Local\Programs\Opera GX\launcher.exe";
+    var present = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { edge, chrome, opera };
+    bool Exists(string path) => present.Contains(path);
+    bool NotBlocked(IsolatedBrowser.BrowserKind kind, string path) => false;
+    // Brave was once the default but is uninstalled: the stale association is skipped quietly.
+    var stale = IsolatedBrowser.SelectLoginBrowser([null, brave], [edge, chrome], null, Exists, NotBlocked);
+    Equal(edge, stale.Executable); Equal(false, stale.IsSystemDefault); Equal(false, stale.ReplacedDefault);
+    // Windows' current choice comes first even when an older association names another browser.
+    var current = IsolatedBrowser.SelectLoginBrowser([chrome, brave], [edge], null, Exists, NotBlocked);
+    Equal(chrome, current.Executable); Equal(true, current.IsSystemDefault); Equal("chrome", current.Id);
+    // An installed default that cannot keep a separate profile is replaced by Edge.
+    var replaced = IsolatedBrowser.SelectLoginBrowser([opera], [edge, chrome], null, Exists, NotBlocked);
+    Equal(edge, replaced.Executable); Equal(true, replaced.ReplacedDefault); Equal("Microsoft Edge", replaced.DisplayName);
+    // A browser whose profile location is fixed by policy is skipped.
+    var policy = IsolatedBrowser.SelectLoginBrowser([edge], [edge, chrome], null, Exists, (kind, _) => kind == IsolatedBrowser.BrowserKind.Edge);
+    Equal(chrome, policy.Executable); Equal(true, policy.ReplacedDefault);
+    // The browser that holds the saved session wins over a changed default while it is installed.
+    Equal(chrome, IsolatedBrowser.SelectLoginBrowser([edge], [edge, chrome], "chrome", Exists, NotBlocked).Executable);
+    Equal(edge, IsolatedBrowser.SelectLoginBrowser([edge], [edge, chrome], "brave", Exists, NotBlocked).Executable);
+    try { IsolatedBrowser.SelectLoginBrowser([brave, opera], [], null, Exists, NotBlocked); throw new Exception("Accepted no usable browser"); }
+    catch (BrowserIsolationException) { }
+    return Task.CompletedTask;
+}));
+tests.Add(("this PC finds a login browser, also without a usable default or without Brave", () =>
+{
+    var chosen = IsolatedBrowser.ResolveLoginBrowser();
+    Equal(true, File.Exists(chosen.Executable));
+    var installed = IsolatedBrowser.InstalledBrowserCandidates();
+    var withoutDefault = IsolatedBrowser.SelectLoginBrowser([], installed, null, File.Exists, (_, _) => false);
+    var withoutBrave = IsolatedBrowser.SelectLoginBrowser(
+        IsolatedBrowser.DefaultBrowserCandidates().Where(path => path == null || IsolatedBrowser.BrowserId(path) != "brave"),
+        installed.Where(path => path == null || IsolatedBrowser.BrowserId(path) != "brave"), null, File.Exists, (_, _) => false);
+    Equal(false, withoutBrave.Id == "brave");
+    Console.WriteLine($"  login browser: {chosen.DisplayName} (default={chosen.IsSystemDefault}) / no usable default: {withoutDefault.DisplayName} / without Brave: {withoutBrave.DisplayName}");
+    Console.WriteLine("  " + IsolatedBrowser.DescribeForDiagnostics());
+    return Task.CompletedTask;
+}));
+tests.Add(("browser association commands resolve to their executable", () =>
+{
+    Equal(@"C:\Program Files\Mozilla Firefox\firefox.exe", IsolatedBrowser.ExtractExecutable(@"C:\Program Files\Mozilla Firefox\firefox.exe -osint -url ""%1"""));
+    Equal(@"C:\Program Files\Google\Chrome\Application\chrome.exe", IsolatedBrowser.ExtractExecutable(@"""C:\Program Files\Google\Chrome\Application\chrome.exe"" --single-argument %1"));
+    Equal(@"C:\Apps\browser.exe", IsolatedBrowser.ExtractExecutable(@"C:\Apps\browser.exe"));
+    Equal(@"C:\Program Files\Google\Chrome\Application\chrome.exe", IsolatedBrowser.CleanPath(@"""C:\Program Files\Google\Chrome\Application\chrome.exe"""));
+    Equal<string?>(null, IsolatedBrowser.CleanPath("  "));
+    Equal<IsolatedBrowser.BrowserKind?>(null, IsolatedBrowser.TryKindOf(@"C:\Apps\launcher.exe"));
+    Equal<IsolatedBrowser.BrowserKind?>(IsolatedBrowser.BrowserKind.Edge, IsolatedBrowser.TryKindOf(@"C:\Apps\MSEDGE.EXE"));
+    return Task.CompletedTask;
+}));
+tests.Add(("the program holding a busy login port can be named", () =>
+{
+    var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+    listener.Start();
+    try
+    {
+        var port = ((System.Net.IPEndPoint)listener.LocalEndpoint).Port;
+        Equal<int?>(Environment.ProcessId, LoopbackPortOwner.FindListeningProcessId(port));
+        using var self = System.Diagnostics.Process.GetCurrentProcess();
+        Equal<string?>(self.ProcessName + ".exe", LoopbackPortOwner.Describe(port));
+    }
+    finally { listener.Stop(); }
+    return Task.CompletedTask;
+}));
 tests.Add(("default browser login uses a separate private profile", () =>
 {
     var browser = @"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe";
@@ -1177,6 +1260,15 @@ tests.Add(("legacy settings ignore malformed priority values", () =>
     var id = Guid.NewGuid().ToString();
     Equal(id, Storage.Parse("{\"Priority\":[\"" + id + "\"]}").AgentId);
     Equal(true, Storage.Parse("{\"SystemBrowserLogin\":true}").SystemBrowserLogin);
+    return Task.CompletedTask;
+}));
+tests.Add(("settings keep the login browser only when it is a supported browser", () =>
+{
+    Equal("chrome", Storage.Parse("{\"LoginBrowserId\":\" Chrome \"}").LoginBrowserId);
+    Equal("", Storage.Parse("{\"LoginBrowserId\":\"..\\\\evil\"}").LoginBrowserId);
+    Equal("", Storage.Parse("{}").LoginBrowserId);
+    var restored = Storage.Parse(System.Text.Json.JsonSerializer.Serialize(new Settings { LoginBrowserId = "msedge" }));
+    Equal("msedge", restored.LoginBrowserId);
     return Task.CompletedTask;
 }));
 tests.Add(("incomplete party responses never join a queue", async () =>

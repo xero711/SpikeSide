@@ -9,7 +9,7 @@ using Microsoft.Win32.SafeHandles;
 namespace ValoAutoPick;
 
 // A dedicated profile keeps the Riot session separate from the user's normal browser.
-internal sealed class PersistentBrowser : IAsyncDisposable
+internal sealed class PersistentBrowser(string? preferredBrowserId = null) : IAsyncDisposable
 {
     private Process? process;
     private string? debuggingPortFile;
@@ -17,6 +17,8 @@ internal sealed class PersistentBrowser : IAsyncDisposable
     private Semaphore? profileLock;
     private BrowserProcessJob? browserJob;
     internal static string Root => Path.Combine(Storage.Folder, "AccountBrowser");
+    /// <summary>The browser this login used; set once <see cref="Open"/> has chosen one.</summary>
+    internal BrowserChoice? Browser { get; private set; }
 
     internal async Task Open(Uri url, bool silent, CancellationToken cancellationToken = default)
     {
@@ -24,9 +26,9 @@ internal sealed class PersistentBrowser : IAsyncDisposable
         if (url.Scheme != Uri.UriSchemeHttps || !url.IsDefaultPort ||
             !url.Host.Equals("auth.riotgames.com", StringComparison.OrdinalIgnoreCase))
             throw new BrowserIsolationException("ログイン先を確認できませんでした");
-        var (executable, kind) = IsolatedBrowser.DefaultBrowser();
-        if (IsolatedBrowser.HasUserDataDirectoryPolicy(kind, executable))
-            throw new BrowserIsolationException("既定ブラウザーの設定によりログイン情報を分離できません");
+        var browser = IsolatedBrowser.ResolveLoginBrowser(preferredBrowserId);
+        var (executable, kind) = (browser.Executable, browser.Kind);
+        Browser = browser;
         var profile = Path.Combine(Root, Path.GetFileNameWithoutExtension(executable).ToLowerInvariant());
         var lockName = "Local\\SpikeSide-AccountBrowser-" + Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(profile.ToUpperInvariant())));
         profileLock = new Semaphore(1, 1, lockName);
@@ -189,6 +191,25 @@ internal sealed class PersistentBrowser : IAsyncDisposable
             return true;
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException or WebSocketException or OperationCanceledException or JsonException or InvalidOperationException) { return false; }
+    }
+
+    /// <summary>
+    /// The browser whose dedicated profile was used most recently. Logins saved before the
+    /// browser was recorded in the settings can only be found this way, so a changed or
+    /// misdetected default browser does not lose an existing session.
+    /// </summary>
+    internal static string? LastUsedProfileBrowser()
+    {
+        try
+        {
+            if (!Directory.Exists(Root) || IsolatedBrowser.HasReparseAncestor(Root)) return null;
+            return new DirectoryInfo(Root).EnumerateDirectories()
+                .Where(directory => IsolatedBrowser.SupportedBrowserIds.Contains(directory.Name.ToLowerInvariant()))
+                .OrderByDescending(directory => directory.LastWriteTimeUtc)
+                .Select(directory => directory.Name.ToLowerInvariant())
+                .FirstOrDefault();
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or System.Security.SecurityException) { return null; }
     }
 
     internal static void Clear()
